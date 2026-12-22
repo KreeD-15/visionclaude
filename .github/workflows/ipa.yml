@@ -7,6 +7,10 @@ on:
       - "ClaudeVision/ios/**"
       - ".github/workflows/ipa.yml"
 
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -15,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26, xcode-27]
+        runner: [macos-26, xcode-27, macos-26-intel]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     defaults:
