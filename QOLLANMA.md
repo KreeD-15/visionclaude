@@ -13,8 +13,8 @@
 3. iPhone: Sozlamalar > Maxfiylik > Developer Mode: yoqing.
 4. Bepul Apple ID bilan 7 kunda bir qayta o'rnatiladi.
 
-## Birinchi ishga tushirish
-1. Gemini kalitini kiriting: https://aistudio.google.com/apikey
-2. Avval **iPhone** kamerasi bilan sinang.
-3. Meta AI ilovasida Developer Mode'ni yoqing, keyin Sozlamalar > **Ko'zoynakni ulash**.
-4. **Ko'zoynak**ni tanlab, **Boshlash**ni bosing.
+## Ishlatish
+1. Sozlamalarda Gemini kalitini kiriting va tekshiring: https://aistudio.google.com/apikey
+2. Ixtiyoriy: Claude API kalitini kiriting, bosh sahifada **Kim javob beradi** ni Claude qiling.
+3. Linzalarni bosib kamera va mikrofonni tanlang, keyin **Boshlash**.
+4. Ko'zoynak kamerasi uchun Meta AI'da Developer Mode va bog'langan Meta akkaunt kerak.

@@ -64,7 +64,7 @@ struct RoundButton: ButtonStyle {
             .font(.system(size: size * 0.38, weight: .semibold))
             .foregroundStyle(active ? Theme.ink : Theme.mist)
             .frame(width: size, height: size)
-            .background(active ? Theme.marigold : Theme.ink.opacity(0.72), in: Circle())
+            .background(active ? Theme.marigold : Theme.lens.opacity(0.9), in: Circle())
             .opacity(configuration.isPressed ? 0.6 : 1)
             .contentShape(Circle())
     }

@@ -44,6 +44,7 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
                 do {
                     try self.configure()
                     if !self.session.isRunning { self.session.startRunning() }
+                    self.lockFrameRate()
                     done.resume()
                 } catch {
                     done.resume(throwing: error)
@@ -54,6 +55,16 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
 
     func stop() {
         queue.async { if self.session.isRunning { self.session.stopRunning() } }
+    }
+
+    /// Qat'iy 30 fps: qorong'ida ham tizim tezlikni pasaytirmaydi.
+    /// Sozlama tugagach qo'yiladi, aks holda sessionPreset uni bekor qiladi.
+    private func lockFrameRate() {
+        guard let device, (try? device.lockForConfiguration()) != nil else { return }
+        let frame = CMTime(value: 1, timescale: 30)
+        device.activeVideoMinFrameDuration = frame
+        device.activeVideoMaxFrameDuration = frame
+        device.unlockForConfiguration()
     }
 
     private func configure() throws {
@@ -80,12 +91,6 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         if let connection = output.connection(with: .video), connection.isVideoRotationAngleSupported(90) {
             connection.videoRotationAngle = 90
         }
-        // Qat'iy 30 fps: qorong'ida ham tizim tezlikni pasaytirmaydi.
-        try device.lockForConfiguration()
-        let frame = CMTime(value: 1, timescale: 30)
-        device.activeVideoMinFrameDuration = frame
-        device.activeVideoMaxFrameDuration = frame
-        device.unlockForConfiguration()
         configured = true
     }
 
