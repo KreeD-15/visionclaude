@@ -1,0 +1,55 @@
+name: IPA yig'ish
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ClaudeVision/ios/**"
+      - ".github/workflows/ipa.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ClaudeVision/ios
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Eng yangi Xcode
+        run: |
+          APP=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$APP"
+          xcodebuild -version
+
+      - name: Loyiha faylini yaratish
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Yig'ish (imzosiz)
+        run: |
+          set -o pipefail
+          xcodebuild -project KozoynakAI.xcodeproj -scheme KozoynakAI \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee build.log | grep -E "error:|warning: .*Services|BUILD" || { grep -n "error" build.log | head -40; exit 1; }
+
+      - name: IPA qilish
+        run: |
+          APP=build/Build/Products/Release-iphoneos/KozoynakAI.app
+          # Meta kutubxonalari ichida bo'lmasa, ilova ochilishi bilan yopiladi.
+          test -d "$APP/Frameworks/MWDATCore.framework"
+          test -d "$APP/Frameworks/MWDATCamera.framework"
+          mkdir Payload && cp -R "$APP" Payload/
+          zip -qry KozoynakAI.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KozoynakAI
+          path: ClaudeVision/ios/KozoynakAI.ipa
+          if-no-files-found: error
