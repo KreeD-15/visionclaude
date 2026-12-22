@@ -11,6 +11,8 @@ final class GeminiLiveClient {
         case assistantText(String)
         case interrupted
         case turnComplete
+        case toolCall(id: String, name: String, question: String)
+        case toolCancelled([String])
         case reconnecting
         case failed(String)
     }
@@ -19,7 +21,13 @@ final class GeminiLiveClient {
         var apiKey: String
         var model: String
         var systemPrompt: String
+        var voice = "Charon"
+        /// Savollarni Claude'ga uzatish uchun vosita beriladi.
+        var usesClaude = false
+        var endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     }
+
+    static let claudeTool = "ask_claude"
 
     var onEvent: ((Event) -> Void)?
 
@@ -27,10 +35,25 @@ final class GeminiLiveClient {
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var setupTimer: Task<Void, Never>?
     private var resumeHandle: String?
     private var attempts = 0
     private var isReady = false
     private var pendingVideo = false
+
+    /// Kalitni bepul tekshiradi: faqat modellar ro'yxatini so'raydi.
+    static func checkKey(_ key: String) async throws {
+        var request = URLRequest(
+            url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")!, timeoutInterval: 15)
+        request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        let (_, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            throw ClaudeClient.Failure(text: status == 429
+                ? "Gemini limiti tugagan. Keyinroq urinib ko'ring."
+                : "Gemini kaliti qabul qilinmadi (\(status)).")
+        }
+    }
 
     func connect(_ config: Config) {
         disconnect()
@@ -70,6 +93,13 @@ final class GeminiLiveClient {
         send(["realtimeInput": ["text": text]])
     }
 
+    func sendToolResponse(id: String, name: String, result: String) {
+        guard isReady else { return }
+        send(["toolResponse": ["functionResponses": [
+            ["id": id, "name": name, "response": ["result": result]],
+        ]]])
+    }
+
     /// Mikrofon o'chirilganda serverdagi qolgan ovozni yakunlaydi.
     func endAudioStream() {
         guard isReady else { return }
@@ -80,13 +110,10 @@ final class GeminiLiveClient {
 
     private func open() {
         guard let config else { return }
-        var parts = URLComponents()
-        parts.scheme = "wss"
-        parts.host = "generativelanguage.googleapis.com"
-        parts.path = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-        parts.queryItems = [URLQueryItem(name: "key", value: config.apiKey)]
-        guard let url = parts.url else {
-            onEvent?(.failed("API kalit noto'g'ri yozilgan."))
+        var parts = URLComponents(string: config.endpoint)
+        parts?.queryItems = [URLQueryItem(name: "key", value: config.apiKey)]
+        guard let url = parts?.url else {
+            onEvent?(.failed("Gemini kaliti noto'g'ri yozilgan."))
             return
         }
 
@@ -95,18 +122,12 @@ final class GeminiLiveClient {
         socket = task
         task.resume()
 
-        var resumption: [String: Any] = [:]
-        if let resumeHandle { resumption["handle"] = resumeHandle }
-        send(["setup": [
-            "model": "models/\(config.model)",
-            "generationConfig": ["responseModalities": ["AUDIO"]],
-            "systemInstruction": ["parts": [["text": config.systemPrompt]]],
-            "inputAudioTranscription": [String: Any](),
-            "outputAudioTranscription": [String: Any](),
-            // Video bilan sessiya aks holda 2 daqiqada tugaydi.
-            "contextWindowCompression": ["slidingWindow": [String: Any]()],
-            "sessionResumption": resumption,
-        ]])
+        send(["setup": Self.setup(config, handle: resumeHandle)])
+        setupTimer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, !Task.isCancelled, self.socket === task, !self.isReady else { return }
+            self.handleDrop(task: task, error: URLError(.timedOut))
+        }
 
         receiveTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -123,7 +144,43 @@ final class GeminiLiveClient {
         }
     }
 
+    static func setup(_ config: Config, handle: String?) -> [String: Any] {
+        var setup: [String: Any] = [
+            "model": "models/\(config.model)",
+            "generationConfig": [
+                "responseModalities": ["AUDIO"],
+                "speechConfig": ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": config.voice]]],
+            ] as [String: Any],
+            "systemInstruction": ["parts": [["text": config.systemPrompt]]],
+            "inputAudioTranscription": [String: Any](),
+            "outputAudioTranscription": [String: Any](),
+            // Video bilan sessiya aks holda 2 daqiqada tugaydi.
+            "contextWindowCompression": ["slidingWindow": [String: Any]()],
+            "sessionResumption": handle.map { ["handle": $0] } ?? [String: String](),
+        ]
+        if config.usesClaude {
+            var tool: [String: Any] = [
+                "name": claudeTool,
+                "description": "Asks a stronger expert model that also sees the current camera photo. Returns the answer to read aloud.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": ["question": [
+                        "type": "STRING",
+                        "description": "The user's full question in their own language, with any context needed to answer it.",
+                    ]],
+                    "required": ["question"],
+                ] as [String: Any],
+            ]
+            // 3.1 faqat ketma-ket chaqiradi va bu maydonni tanimaydi.
+            if config.model.contains("3.8") { tool["behavior"] = "BLOCKING" }
+            setup["tools"] = [["functionDeclarations": [tool]]]
+        }
+        return setup
+    }
+
     private func closeSocket() {
+        setupTimer?.cancel()
+        setupTimer = nil
         isReady = false
         pendingVideo = false
         receiveTask?.cancel()
@@ -183,6 +240,16 @@ final class GeminiLiveClient {
            update["resumable"] as? Bool == true,
            let handle = update["newHandle"] as? String {
             resumeHandle = handle
+        }
+        if let calls = (json["toolCall"] as? [String: Any])?["functionCalls"] as? [[String: Any]] {
+            for call in calls {
+                guard let id = call["id"] as? String, let name = call["name"] as? String else { continue }
+                let question = (call["args"] as? [String: Any])?["question"] as? String ?? ""
+                onEvent?(.toolCall(id: id, name: name, question: question))
+            }
+        }
+        if let ids = (json["toolCallCancellation"] as? [String: Any])?["ids"] as? [String] {
+            onEvent?(.toolCancelled(ids))
         }
         if let content = json["serverContent"] as? [String: Any] {
             handleContent(content)

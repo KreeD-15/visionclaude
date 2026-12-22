@@ -21,7 +21,7 @@ jobs:
       matrix:
         runner: [macos-26, xcode-27, macos-26-intel]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: ClaudeVision/ios
@@ -36,8 +36,9 @@ jobs:
 
       - name: Loyiha faylini yaratish
         run: |
-          brew install xcodegen
-          xcodegen generate
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp
+          /tmp/xcodegen/bin/xcodegen generate
 
       - name: Yig'ish (imzosiz)
         run: |
@@ -61,3 +62,27 @@ jobs:
           name: KozoynakAI-${{ matrix.runner }}
           path: ClaudeVision/ios/KozoynakAI.ipa
           if-no-files-found: error
+
+      - name: Testlar (simulyator)
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys;d=json.load(sys.stdin)['devices'];print([x['udid'] for k in sorted(d) if 'iOS' in k for x in d[k] if 'iPhone' in x['name']][-1])")
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          set -o pipefail
+          xcodebuild -project KozoynakAI.xcodeproj -scheme KozoynakAI -configuration Debug \
+            -destination "id=$UDID" -derivedDataPath simbuild test 2>&1 | tee test.log \
+            | grep -E "error:|Test Case.*(passed|failed)|TEST" || { tail -40 test.log; exit 1; }
+
+      - name: Ekran rasmlari
+        if: success()
+        run: |
+          APP=$(ls -d simbuild/Build/Products/Debug-iphonesimulator/KozoynakAI.app)
+          xcrun simctl install "$UDID" "$APP"
+          for S in home live settings; do
+            SIMCTL_CHILD_DEMO=$S xcrun simctl launch --terminate-running-process "$UDID" com.kreed15.kozoynakai
+            sleep 12
+            xcrun simctl io "$UDID" screenshot "$S.png"
+            sips -Z 1100 -s format jpeg -s formatOptions 60 "$S.png" --out "$S.jpg" > /dev/null
+            echo "SHOT-$S:$(base64 -i "$S.jpg" | tr -d '\n')"
+          done

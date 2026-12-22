@@ -1,63 +1,81 @@
 import AVFoundation
 
-/// Mikrofon (16 kHz PCM) va Gemini ovozi (24 kHz PCM). Ovozli qo'ng'iroq rejimi
-/// aks-sadoni o'chiradi, shuning uchun gapirib turganda ham bo'lish mumkin.
+/// Mikrofon (16 kHz PCM) va Gemini ovozi (24 kHz PCM).
 final class LiveAudio {
     /// Audio oqimida chaqiriladi.
     var onMicData: ((Data) -> Void)?
-    /// Asosiy oqimda chaqiriladi.
+    /// Quyidagilar asosiy oqimda chaqiriladi.
     var onProblem: ((String) -> Void)?
-    /// Mikrofon tayyor (true) yoki qayta ulanyapti (false).
     var onReady: ((Bool) -> Void)?
 
     private var engine = AVAudioEngine()
     private var player = AVAudioPlayerNode()
-    private var observers: [NSObjectProtocol] = []
     private var useGlassesMic = true
-    private(set) var isRunning = false
     private var generation = 0
-    private var restartTask: Task<Void, Never>?
+    private var monitor: Task<Void, Never>?
+    private var interruption: NSObjectProtocol?
+    private var health = AudioHealth()
+    private var lastAction = Date()
+    private var tapFormat: AVAudioFormat?
+    private var hasTap = false
+    private var reportedReady = false
+    private var playbackEnds = Date.distantPast
+
+    private let lock = NSLock()
+    private var lastBuffer: Date?
+    /// Aks-sado filtri yo'q bo'lsa, ilova o'z ovozini eshitmasligi uchun gapirganda mikrofon yopiladi.
+    private var halfDuplex = false
+    private var speakingUntil = Date.distantPast
 
     private let playFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
     private let micFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
 
+    var isSpeaking: Bool { playbackEnds > Date() }
+
+    var inputName: String {
+        AVAudioSession.sharedInstance().currentRoute.inputs.first?.portName ?? "Mikrofon yo'q"
+    }
+
+    var isGlassesMicActive: Bool {
+        AVAudioSession.sharedInstance().currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
+    }
+
     /// Ko'zoynak ovozi: HFP yo'li kamera oqimidan OLDIN ochilishi kerak.
     @MainActor
     func start(useGlassesMic: Bool) async throws {
+        stop()
         self.useGlassesMic = useGlassesMic
-        generation += 1
         let current = generation
+        health = AudioHealth()
+        reportedReady = false
         try configureSession()
-        isRunning = true
-        do {
-            try await startWithRetry(current)
-        } catch {
-            if current == generation { stop() }
-            throw error
-        }
+        await waitForGlasses()
         guard current == generation else { throw CancellationError() }
-        observe()
+        rebuild(filter: true)
+        observeInterruptions()
+        monitor = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, !Task.isCancelled, current == self.generation else { return }
+                self.checkHealth()
+            }
+        }
     }
 
     @MainActor
     func stop() {
         generation += 1
-        isRunning = false
-        restartTask?.cancel()
-        restartTask = nil
-        observers.forEach(NotificationCenter.default.removeObserver)
-        observers = []
+        monitor?.cancel()
+        monitor = nil
+        if let interruption { NotificationCenter.default.removeObserver(interruption) }
+        interruption = nil
         stopEngine()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    /// Ayni paytda ishlayotgan mikrofon nomi.
-    var inputName: String {
-        AVAudioSession.sharedInstance().currentRoute.inputs.first?.portName ?? "mikrofon yo'q"
-    }
-
+    @MainActor
     func play(_ pcm24k: Data) {
         guard engine.isRunning else { return }
         let frames = pcm24k.count / 2
@@ -73,10 +91,76 @@ final class LiveAudio {
         }
         player.scheduleBuffer(buffer, completionHandler: nil)
         if !player.isPlaying { player.play() }
+        setPlaybackEnds(max(playbackEnds, Date()).addingTimeInterval(Double(frames) / 24_000))
     }
 
+    @MainActor
     func stopPlayback() {
         player.stop()
+        setPlaybackEnds(.distantPast)
+    }
+
+    // MARK: - Sog'liq nazorati
+
+    @MainActor
+    private func checkHealth() {
+        lock.lock()
+        let buffer = lastBuffer
+        lock.unlock()
+        let action = health.check(
+            now: Date(), engineRunning: engine.isRunning, lastAction: lastAction,
+            lastBuffer: buffer, glassesMic: useGlassesMic)
+        switch action {
+        case .healthy: report(true)
+        case .wait: break
+        case .resume:
+            report(false)
+            resume()
+        case .rebuild:
+            report(false)
+            rebuild(filter: true)
+        case .rebuildWithoutFilter:
+            report(false)
+            rebuild(filter: false)
+            if health.failures == 8 {
+                onProblem?("Mikrofon ochilmayapti. Boshqa ilovada qo'ng'iroq ochiq bo'lsa, uni yoping.")
+            }
+        case .phoneMic:
+            report(false)
+            useGlassesMic = false
+            try? configureSession()
+            rebuild(filter: true)
+            onProblem?("Ko'zoynak mikrofoni javob bermadi, iPhone mikrofoniga o'tdim.")
+        }
+    }
+
+    @MainActor
+    private func report(_ ready: Bool) {
+        guard ready != reportedReady else { return }
+        reportedReady = ready
+        onReady?(ready)
+    }
+
+    /// Yo'l almashganda dvigatel to'xtaydi. Format o'zgarmagan bo'lsa, shuni davom ettirish yetadi.
+    @MainActor
+    private func resume() {
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        guard hasTap, let tapFormat, format == tapFormat else { return rebuild(filter: true) }
+        lastAction = Date()
+        engine.prepare()
+        do { try engine.start() } catch { rebuild(filter: true) }
+    }
+
+    @MainActor
+    private func rebuild(filter: Bool) {
+        stopEngine()
+        do {
+            try startEngine(filter: filter && !isGlassesMicActive)
+        } catch {
+            print("[Audio] \(error)")
+            stopEngine()
+        }
+        lastAction = Date()
     }
 
     // MARK: - Ichki
@@ -87,51 +171,25 @@ final class LiveAudio {
         if useGlassesMic { options.insert(.allowBluetoothHFP) }
         try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
         try session.setActive(true)
-        if useGlassesMic,
-           let glasses = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) {
-            try session.setPreferredInput(glasses)
-        } else {
-            try session.setPreferredInput(nil)
-        }
+        let glasses = session.availableInputs?.first { $0.portType == .bluetoothHFP }
+        try session.setPreferredInput(useGlassesMic ? glasses : nil)
     }
 
-    private var isHFP: Bool {
-        AVAudioSession.sharedInstance().currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
-    }
-
-    /// Ko'zoynak mikrofoniga o'tish bir necha soniya oladi, shu paytda format 0 bo'lib turadi.
+    /// Ko'zoynak mikrofoniga o'tish bir necha soniya oladi.
     @MainActor
-    private func startWithRetry(_ current: Int) async throws {
-        onReady?(false)
-        if useGlassesMic,
-           AVAudioSession.sharedInstance().availableInputs?.contains(where: { $0.portType == .bluetoothHFP }) == true {
-            for _ in 0..<12 where !isHFP {
-                try await Task.sleep(nanoseconds: 250_000_000)
-                guard current == generation else { throw CancellationError() }
-            }
+    private func waitForGlasses() async {
+        let inputs = AVAudioSession.sharedInstance().availableInputs ?? []
+        guard useGlassesMic, inputs.contains(where: { $0.portType == .bluetoothHFP }) else { return }
+        for _ in 0..<12 where !isGlassesMicActive {
+            try? await Task.sleep(nanoseconds: 250_000_000)
         }
-        var lastError: Error?
-        for attempt in 0..<12 {
-            guard current == generation else { throw CancellationError() }
-            do {
-                // Ko'zoynak aks-sadoni o'zi o'chiradi. Telefonda ham filtr xalaqit bersa, usiz ochamiz.
-                try startEngine(echoFilter: !isHFP && attempt < 6)
-                onReady?(true)
-                return
-            } catch {
-                lastError = error
-                stopEngine()
-                try await Task.sleep(nanoseconds: 400_000_000)
-            }
-        }
-        throw lastError ?? CancellationError()
     }
 
-    private func startEngine(echoFilter: Bool) throws {
+    private func startEngine(filter: Bool) throws {
         engine = AVAudioEngine()
         player = AVAudioPlayerNode()
         let input = engine.inputNode
-        if echoFilter { try input.setVoiceProcessingEnabled(true) }
+        if filter { try input.setVoiceProcessingEnabled(true) }
 
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: playFormat)
@@ -140,24 +198,48 @@ final class LiveAudio {
         guard format.channelCount > 0, format.sampleRate > 0,
               let converter = AVAudioConverter(from: format, to: micFormat) else {
             throw NSError(domain: "LiveAudio", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Mikrofon tayyor emas. Qayta urinib ko'ring."])
+                NSLocalizedDescriptionKey: "Mikrofon formati hali tayyor emas."])
         }
         // Ovoz filtri bir necha kanal berishi mumkin, birinchisi yetadi.
         converter.channelMap = [0]
 
+        lock.lock()
+        halfDuplex = !filter && !isGlassesMicActive
+        lock.unlock()
+
         let target = micFormat
         input.installTap(onBus: 0, bufferSize: 2_048, format: format) { [weak self] buffer, _ in
-            guard let data = Self.convert(buffer, with: converter, to: target) else { return }
-            self?.onMicData?(data)
+            guard let self else { return }
+            let now = Date()
+            self.lock.lock()
+            self.lastBuffer = now
+            let blocked = self.halfDuplex && self.speakingUntil.addingTimeInterval(0.3) > now
+            self.lock.unlock()
+            guard !blocked, let data = Self.convert(buffer, with: converter, to: target) else { return }
+            self.onMicData?(data)
         }
+        hasTap = true
+        tapFormat = format
         engine.prepare()
         try engine.start()
     }
 
     private func stopEngine() {
-        engine.inputNode.removeTap(onBus: 0)
-        player.stop()
-        engine.stop()
+        if hasTap { engine.inputNode.removeTap(onBus: 0) }
+        hasTap = false
+        tapFormat = nil
+        if engine.isRunning {
+            player.stop()
+            engine.stop()
+        }
+        setPlaybackEnds(.distantPast)
+    }
+
+    private func setPlaybackEnds(_ date: Date) {
+        playbackEnds = date
+        lock.lock()
+        speakingUntil = date
+        lock.unlock()
     }
 
     private static func convert(
@@ -181,43 +263,18 @@ final class LiveAudio {
         return Data(bytes: samples, count: Int(output.frameLength) * 2)
     }
 
-    private func observe() {
-        let center = NotificationCenter.default
-        // Ko'zoynak ulanganda/uzilganda dvigatel to'xtaydi, yangi yo'l bilan qayta ochamiz.
-        observers.append(center.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main
-        ) { [weak self] note in
-            guard let self, self.isRunning, (note.object as? AVAudioEngine) === self.engine else { return }
-            Task { @MainActor in self.restart(reconfigure: false) }
-        })
-        observers.append(center.addObserver(
+    /// Telefon qo'ng'irog'i tugagach, ovoz sessiyasini qayta yoqamiz.
+    @MainActor
+    private func observeInterruptions() {
+        interruption = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
         ) { [weak self] note in
-            guard let self, self.isRunning,
-                  let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
-            Task { @MainActor in self.restart(reconfigure: true) }
-        })
-    }
-
-    /// Bir nechta xabar ketma-ket kelsa, faqat oxirgisi bajariladi.
-    @MainActor
-    private func restart(reconfigure: Bool) {
-        guard isRunning else { return }
-        let current = generation
-        restartTask?.cancel()
-        onReady?(false)
-        restartTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: 400_000_000)
-                guard let self, current == self.generation else { return }
-                self.stopEngine()
-                // Yo'l almashganda sessiyani qayta sozlash yana yangi almashish chaqiradi.
-                if reconfigure { try self.configureSession() }
-                try await self.startWithRetry(current)
-            } catch {
-                guard !Task.isCancelled, !(error is CancellationError) else { return }
-                self?.onProblem?("Ovoz: \(error.localizedDescription)")
+            Task { @MainActor in
+                guard let self, self.monitor != nil else { return }
+                try? self.configureSession()
+                self.rebuild(filter: true)
             }
         }
     }

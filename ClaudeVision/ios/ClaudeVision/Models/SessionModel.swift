@@ -2,190 +2,338 @@ import AVFoundation
 import Combine
 import SwiftUI
 
-enum FrameSource: String, CaseIterable, Identifiable {
+enum FrameSource: String {
     case glasses, phone
-    var id: String { rawValue }
-    var title: String { self == .glasses ? "Ko'zoynak" : "iPhone" }
 }
 
 @MainActor
 final class SessionModel: ObservableObject {
     enum Phase { case idle, connecting, live }
+    enum Activity: Equatable { case connecting, micConnecting, muted, listening, thinking, speaking }
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var preview: UIImage?
-    @Published private(set) var cameraStatus = ""
+    @Published private(set) var activeSource: FrameSource?
+    @Published private(set) var cameraNote = ""
+    @Published private(set) var fps = 0
     @Published private(set) var micName = ""
     @Published private(set) var micReady = false
-    @Published private(set) var framesSent = 0
+    @Published private(set) var level: Double = 0
+    @Published private(set) var isSpeaking = false
+    @Published private(set) var isThinking = false
     @Published private(set) var transcript: [TranscriptLine] = []
-    @Published var errorMessage: String?
-    @Published var isMuted = false { didSet { muteChanged() } }
+    @Published var notice: String?
+    @Published var isMuted = false { didSet { if isMuted { client.endAudioStream() } } }
+    @Published var torch = false { didSet { phone.setTorch(torch) } }
+    @Published var zoomed = false { didSet { phone.setZoom(zoomed ? 2 : 1) } }
 
-    @AppStorage("source") var source: FrameSource = .glasses
-    @AppStorage("mode") var mode: AssistantMode = .general
-    @AppStorage("model") var model: LiveModel = .flash31
+    @AppStorage("source") var source: FrameSource = .phone
     @AppStorage("glassesMic") var useGlassesMic = true
-    @Published var apiKey = KeychainStore.load()
+    @AppStorage("brain") var brain: Brain = .gemini
+    @AppStorage("model") var model: LiveModel = .flash31
+    @AppStorage("claudeModel") var claudeModel: ClaudeModel = .sonnet
+    @AppStorage("voice") var voice: Voice = .charon
+    @AppStorage("commentary") var commentary = false
+    @Published private(set) var geminiKey = KeychainStore.load(.gemini)
+    @Published private(set) var claudeKey = KeychainStore.load(.claude)
 
     let glasses = GlassesCamera()
-    private let phone = PhoneCamera()
+    let phone = PhoneCamera()
+    let history = History()
     private let client = GeminiLiveClient()
     private let audio = LiveAudio()
-    private var lineOpen = false
+
     private var watch: AnyCancellable?
+    private var ticker: Task<Void, Never>?
+    private var claudeTasks: [String: Task<Void, Never>] = [:]
+    private var claudeTurns: [ClaudeClient.Turn] = []
+    /// Claude javobi matnda to'liq chiqadi, Gemini uni o'qiyotganda takrorlamaymiz.
+    private var readingClaude = false
+    private var lineOpen = false
+    private var latest: UIImage?
+    private var scene = SceneChange()
+    private var lastTalk = Date()
+    private var smoothedLevel = 0.0
+
+    var activity: Activity {
+        if phase != .live { return .connecting }
+        if isThinking { return .thinking }
+        if isSpeaking { return .speaking }
+        if isMuted { return .muted }
+        return micReady ? .listening : .micConnecting
+    }
 
     init() {
         watch = glasses.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
 
-        let preview: (UIImage) -> Void = { [weak self] image in
-            guard let self, self.phase != .idle else { return }
-            self.preview = image
+        glasses.onImage = { [weak self] image in self?.receive(image, from: .glasses) }
+        glasses.onJPEG = { [weak self] in self?.sendFrame($0, from: .glasses) }
+        glasses.onFPS = { [weak self] in self?.fps = $0 }
+        glasses.onStatus = { [weak self] in self?.cameraNote = $0 }
+        glasses.onError = { [weak self] in self?.notice = $0 }
+        glasses.onFailed = { [weak self] reason in
+            guard let self, self.phase != .idle, self.activeSource == .glasses else { return }
+            self.notice = "\(reason) iPhone kamerasiga o'tdim."
+            Task { await self.startPhone() }
         }
-        let jpeg: (Data) -> Void = { [weak self] data in
-            guard let self, self.phase == .live else { return }
-            self.client.sendFrame(data)
-            self.framesSent += 1
-        }
-        glasses.onPreview = preview
-        glasses.onJPEG = jpeg
-        glasses.onStatus = { [weak self] in self?.cameraStatus = $0 }
-        glasses.onError = { [weak self] in self?.errorMessage = $0 }
-        phone.onPreview = preview
-        phone.onJPEG = jpeg
+        phone.onImage = { [weak self] image in self?.receive(image, from: .phone) }
+        phone.onJPEG = { [weak self] in self?.sendFrame($0, from: .phone) }
+        phone.onFPS = { [weak self] in self?.fps = $0 }
 
         audio.onMicData = { [weak self] data in
-            Task { @MainActor in
-                guard let self, !self.isMuted else { return }
-                self.client.sendAudio(data)
+            let level = Self.loudness(data)
+            // Tartib buzilmasligi uchun navbat bilan.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.phase != .idle, !self.isMuted else { return }
+                    self.smoothedLevel = max(level, self.smoothedLevel * 0.8)
+                    self.client.sendAudio(data)
+                }
             }
         }
-        audio.onProblem = { [weak self] text in
-            Task { @MainActor in self?.errorMessage = text }
-        }
+        audio.onProblem = { [weak self] in self?.notice = $0 }
         audio.onReady = { [weak self] ready in
-            Task { @MainActor in
-                guard let self, self.phase != .idle else { return }
-                self.micReady = ready
-                if ready { self.micName = self.audio.inputName }
-            }
+            guard let self, self.phase != .idle else { return }
+            self.micReady = ready
+            if ready { self.micName = self.audio.inputName }
         }
         client.onEvent = { [weak self] in self?.handle($0) }
     }
 
-    func saveKey(_ value: String) {
-        apiKey = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !KeychainStore.save(apiKey) {
-            errorMessage = "Kalit saqlanmadi. Ilova yopilsa, qayta kiritish kerak bo'ladi."
-        }
+    func save(gemini: String, claude: String) {
+        geminiKey = gemini.trimmingCharacters(in: .whitespacesAndNewlines)
+        claudeKey = claude.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = KeychainStore.save(geminiKey, for: .gemini) && KeychainStore.save(claudeKey, for: .claude)
+        if claudeKey.isEmpty { brain = .gemini }
+        if !saved { notice = "Kalit saqlanmadi. Ilova yopilsa, qayta kiritasiz." }
     }
 
-    // MARK: - Boshlash / to'xtatish
+    // MARK: - Boshlash va to'xtatish
 
     func start() async {
         guard phase == .idle else { return }
-        errorMessage = nil
-        guard !apiKey.isEmpty else {
-            errorMessage = "Avval Sozlamalarda Gemini API kalitini kiriting."
+        notice = nil
+        guard !geminiKey.isEmpty else {
+            notice = "Avval sozlamalarda Gemini kalitini kiriting."
             return
         }
+        if brain == .claude && claudeKey.isEmpty { brain = .gemini }
         phase = .connecting
         guard await AVAudioApplication.requestRecordPermission() else {
             stop()
-            errorMessage = "Mikrofonga ruxsat berilmagan. iPhone sozlamalaridan yoqing."
+            notice = "Mikrofonga ruxsat yo'q. iPhone sozlamalaridan yoqing."
             return
         }
         guard phase == .connecting else { return }
 
         transcript = []
-        framesSent = 0
+        claudeTurns = []
+        scene = SceneChange()
+        lastTalk = Date()
         isMuted = false
         UIApplication.shared.isIdleTimerDisabled = true
 
         do {
             // Tartib muhim: avval ovoz yo'li (HFP), keyin kamera.
             try await audio.start(useGlassesMic: useGlassesMic)
-            micName = audio.inputName
         } catch is CancellationError {
             return
         } catch {
             stop()
-            errorMessage = "Ovoz: \(error.localizedDescription)"
+            notice = "Ovoz ochilmadi: \(error.localizedDescription)"
             return
         }
         guard phase == .connecting else { return }
-        client.connect(.init(apiKey: apiKey, model: model.rawValue, systemPrompt: mode.systemPrompt))
+        client.connect(.init(
+            apiKey: geminiKey, model: model.rawValue,
+            systemPrompt: Prompts.system(claude: brain == .claude),
+            voice: voice.rawValue, usesClaude: brain == .claude))
+        startTicker()
         await startCamera()
     }
 
     func stop() {
+        if phase != .idle { history.add(transcript) }
         phase = .idle
+        ticker?.cancel()
+        ticker = nil
+        claudeTasks.values.forEach { $0.cancel() }
+        claudeTasks = [:]
         client.disconnect()
         audio.stop()
         glasses.stop()
+        if torch { torch = false }
+        if zoomed { zoomed = false }
         phone.stop()
+        activeSource = nil
         preview = nil
-        cameraStatus = ""
+        latest = nil
+        cameraNote = ""
+        fps = 0
+        level = 0
         lineOpen = false
+        readingClaude = false
         micReady = false
+        isSpeaking = false
+        isThinking = false
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
-    func ask(_ text: String) {
-        guard phase == .live else { return }
+    func ask(_ text: String, shown: String? = nil) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard phase == .live, !text.isEmpty else { return }
+        audio.stopPlayback()
+        lastTalk = Date()
+        if let latest { client.sendFrame(FrameEncoder.jpeg(latest, maxSide: 1_024, quality: 0.75)) }
         client.sendText(text)
-        append(.user, text)
+        lineOpen = false
+        append(.user, shown ?? text)
         lineOpen = false
     }
 
+    // MARK: - Kamera
+
+    func switchCamera() async {
+        guard phase != .idle else { return }
+        if activeSource == .glasses {
+            source = .phone
+            glasses.stop()
+            await startPhone()
+        } else {
+            guard glasses.isRegistered else {
+                notice = "Ko'zoynak kamerasi hali ulanmagan. Sozlamalardan ulang."
+                return
+            }
+            source = .glasses
+            await startCamera()
+        }
+    }
+
     private func startCamera() async {
-        // Ko'zoynak kamerasi Meta'da ro'yxatdan o'tmagan bo'lsa, suhbat kamerasiz qolmasin.
-        let useGlasses = source == .glasses && glasses.isRegistered
-        switch useGlasses {
-        case true:
-            glasses.start()
-        case false:
-            do {
-                try await phone.start()
-                if phase == .idle { phone.stop() } else {
-                    cameraStatus = source == .glasses
-                        ? "Ko'zoynak kamerasi ulanmagan, iPhone ko'ryapti"
-                        : "iPhone kamerasi ko'ryapti"
-                }
-            } catch {
-                cameraStatus = "Kamera ochilmadi"
-                errorMessage = error.localizedDescription
+        guard source == .glasses, glasses.isRegistered else {
+            if source == .glasses { notice = "Ko'zoynak kamerasi ulanmagan, iPhone kamerasi ishlaydi." }
+            return await startPhone()
+        }
+        torch = false
+        phone.stop()
+        activeSource = .glasses
+        preview = nil
+        latest = nil
+        glasses.start()
+    }
+
+    private func startPhone() async {
+        activeSource = .phone
+        preview = nil
+        latest = nil
+        cameraNote = ""
+        do {
+            try await phone.start()
+            if phase == .idle || activeSource != .phone { phone.stop() }
+        } catch {
+            cameraNote = "Kamera ochilmadi"
+            notice = error.localizedDescription
+        }
+    }
+
+    private func receive(_ image: UIImage, from origin: FrameSource) {
+        guard phase != .idle, activeSource == origin else { return }
+        latest = image
+        if origin == .glasses { preview = image }
+    }
+
+    private func sendFrame(_ jpeg: Data, from origin: FrameSource) {
+        guard phase == .live, activeSource == origin else { return }
+        client.sendFrame(jpeg)
+    }
+
+    // MARK: - Holat va jonli sharh
+
+    private func startTicker() {
+        ticker = Task { [weak self] in
+            var ticks = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard let self, !Task.isCancelled else { return }
+                self.smoothedLevel *= 0.85
+                self.level = self.isMuted ? 0 : self.smoothedLevel
+                let speaking = self.audio.isSpeaking
+                if speaking { self.lastTalk = Date() }
+                if speaking != self.isSpeaking { self.isSpeaking = speaking }
+                ticks += 1
+                if ticks % 20 == 0 { self.commentIfNeeded() }
             }
         }
     }
 
-    private func muteChanged() {
-        if isMuted { client.endAudioStream() }
+    /// Jonli sharh: jimlik bo'lsa va manzara o'zgargan bo'lsa, ko'rganini o'zi aytadi.
+    private func commentIfNeeded() {
+        guard commentary, phase == .live, !isThinking, !isSpeaking, let latest,
+              Date().timeIntervalSince(lastTalk) > 5, scene.isNew(latest) else { return }
+        lastTalk = Date()
+        client.sendText(Prompts.commentary)
     }
 
-    // MARK: - Gemini hodisalari
+    // MARK: - Gemini va Claude
 
     private func handle(_ event: GeminiLiveClient.Event) {
         switch event {
         case .ready:
             phase = .live
-            micName = audio.inputName
         case .audio(let data):
             audio.play(data)
         case .userText(let text):
+            lastTalk = Date()
             append(.user, text)
         case .assistantText(let text):
-            append(.assistant, text)
+            if !readingClaude { append(.assistant, text) }
+        case .toolCall(let id, let name, let question):
+            askClaude(id: id, name: name, question: question)
+        case .toolCancelled(let ids):
+            ids.forEach { claudeTasks.removeValue(forKey: $0)?.cancel() }
+            isThinking = !claudeTasks.isEmpty
         case .interrupted:
             audio.stopPlayback()
             lineOpen = false
+            readingClaude = false
         case .turnComplete:
             lineOpen = false
+            readingClaude = false
         case .reconnecting:
             if phase == .live { phase = .connecting }
         case .failed(let text):
             stop()
-            errorMessage = text
+            notice = text
+        }
+    }
+
+    private func askClaude(id: String, name: String, question: String) {
+        isThinking = true
+        let claude = ClaudeClient(apiKey: claudeKey, model: claudeModel.rawValue)
+        let photo = latest.map { FrameEncoder.jpeg($0, maxSide: 1_568, quality: 0.8) }
+        let turns = claudeTurns
+        claudeTasks[id] = Task { [weak self] in
+            let result: Result<String, Error>
+            do {
+                result = .success(try await claude.ask(question, jpeg: photo, history: turns))
+            } catch {
+                result = .failure(error)
+            }
+            guard let self, !Task.isCancelled, self.phase != .idle else { return }
+            self.claudeTasks[id] = nil
+            self.isThinking = !self.claudeTasks.isEmpty
+            switch result {
+            case .success(let answer):
+                self.claudeTurns.append(.init(question: question, answer: answer))
+                self.lineOpen = false
+                self.append(.claude, answer)
+                self.lineOpen = false
+                self.readingClaude = true
+                self.client.sendToolResponse(id: id, name: name, result: answer)
+            case .failure(let error):
+                self.notice = error.localizedDescription
+                self.client.sendToolResponse(id: id, name: name, result: "Xato: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -195,8 +343,38 @@ final class SessionModel: ObservableObject {
             transcript[last].text += text
         } else {
             transcript.append(TranscriptLine(role: role, text: text))
-            if transcript.count > 100 { transcript.removeFirst() }
+            if transcript.count > 200 { transcript.removeFirst() }
         }
         lineOpen = true
     }
+
+    nonisolated static func loudness(_ pcm: Data) -> Double {
+        let count = pcm.count / 2
+        guard count > 0 else { return 0 }
+        let sum = pcm.withUnsafeBytes { raw in
+            (0..<count).reduce(0.0) { total, i in
+                let sample = Double(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))) / 32_768
+                return total + sample * sample
+            }
+        }
+        return min(1, (sum / Double(count)).squareRoot() * 6)
+    }
+
+    #if DEBUG
+    /// Simulyatorda ekran rasmini olish uchun.
+    func loadDemo() {
+        phase = .live
+        micReady = true
+        level = 0.6
+        fps = 30
+        micName = "RB Meta 0187"
+        activeSource = .phone
+        brain = .claude
+        preview = DemoPhoto.make()
+        transcript = [
+            TranscriptLine(role: .user, text: "Bu simlardan qaysi biri kuygan?"),
+            TranscriptLine(role: .claude, text: "Chapdagi qizil simning izolyatsiyasi qoraygan. Tegishdan oldin tokni o'chiring va tester bilan tekshiring."),
+        ]
+    }
+    #endif
 }

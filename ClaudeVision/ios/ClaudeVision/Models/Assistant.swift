@@ -1,71 +1,92 @@
 import Foundation
 
-/// Gemini Live modeli. Google 3.8 da ovozga javob bermay qolish xatosi haqida
-/// shikoyatlar bor (2026-yil noyabr), shuning uchun standart tanlov 3.1.
+/// Gemini Live modeli. 3.8 da ovozga javob bermay qolish haqida shikoyatlar bo'lgan,
+/// shuning uchun standart tanlov 3.1.
 enum LiveModel: String, CaseIterable, Identifiable {
     case flash31 = "gemini-3.1-flash-live-preview"
     case live38 = "gemini-3.8-live"
 
     var id: String { rawValue }
+    var title: String { self == .flash31 ? "3.1 Flash Live" : "3.8 Live" }
+}
+
+enum Brain: String, CaseIterable, Identifiable {
+    case gemini, claude
+    var id: String { rawValue }
+    var title: String { self == .gemini ? "Gemini" : "Claude" }
+}
+
+enum Voice: String, CaseIterable, Identifiable {
+    case charon = "Charon", puck = "Puck", kore = "Kore", aoede = "Aoede"
+    var id: String { rawValue }
     var title: String {
         switch self {
-        case .flash31: return "Gemini 3.1 Flash Live"
-        case .live38: return "Gemini 3.8 Live"
+        case .charon: return "Charon, erkak"
+        case .puck: return "Puck, erkak"
+        case .kore: return "Kore, ayol"
+        case .aoede: return "Aoede, ayol"
         }
     }
 }
 
-enum AssistantMode: String, CaseIterable, Identifiable {
-    case general, mechanic, electrician, reader
+enum QuickAsk: String, CaseIterable, Identifiable {
+    case see, read, translate, fault, how
 
     var id: String { rawValue }
-
     var title: String {
         switch self {
-        case .general: return "Umumiy"
-        case .mechanic: return "Avtousta"
-        case .electrician: return "Elektrik"
-        case .reader: return "O'qish"
+        case .see: return "Nima ko'ryapsan?"
+        case .read: return "Yozuvni o'qi"
+        case .translate: return "Tarjima qil"
+        case .fault: return "Nosozlikni top"
+        case .how: return "Qanday ishlatiladi?"
         }
     }
-
-    var icon: String {
+    var prompt: String {
         switch self {
-        case .general: return "eye.fill"
-        case .mechanic: return "wrench.and.screwdriver.fill"
-        case .electrician: return "bolt.fill"
-        case .reader: return "doc.text.viewfinder"
+        case .see: return "Hozir kamerada nima ko'rinyapti? Qisqa aytib ber."
+        case .read: return "Kameradagi yozuvni aynan o'qib ber."
+        case .translate: return "Kameradagi yozuvni o'zbekchaga tarjima qilib ber."
+        case .fault: return "Kameradagi narsada nosozlik yoki shikast ko'rinyaptimi? Birinchi nimani tekshiray?"
+        case .how: return "Kameradagi narsa nima va uni qanday ishlataman?"
         }
-    }
-
-    private var role: String {
-        switch self {
-        case .general:
-            return "Help with whatever the user is looking at: objects, text, places, tasks."
-        case .mechanic:
-            return "Act as an experienced car mechanic. Identify parts, look for leaks, worn belts, loose hoses and connectors, corrosion and burnt wires. Diagnose step by step: suggest ONE check at a time, starting with the simplest and cheapest, then ask what the user sees or hears."
-        case .electrician:
-            return "Act as an experienced electrician. Identify breakers, wires, sockets and meters. Always make sure the power is off and verified with a tester before suggesting that anything is touched."
-        case .reader:
-            return "Read visible text exactly as written. If it is not in Uzbek, also give a short Uzbek translation."
-        }
-    }
-
-    var systemPrompt: String {
-        """
-        You are a hands-free assistant. The user wears camera glasses; you receive about one video frame per second from their point of view, plus their voice.
-        Always speak Uzbek (o'zbek tili), naturally and simply. Switch language only if the user speaks another language. Common Russian names for parts are fine because the user knows them.
-        Keep answers to one to three short sentences unless asked for more.
-        \(role)
-        Only describe what is really visible. If the picture is blurry, dark or the part is out of view, say so and ask the user to move closer or change the angle. Never invent part names, numbers, readings or fault codes; say when you are unsure.
-        Before suggesting work near hot, moving, pressurised, fuel or high-voltage parts, give a short safety warning first.
-        """
     }
 }
 
-struct TranscriptLine: Identifiable, Equatable {
-    enum Role { case user, assistant }
-    let id = UUID()
-    let role: Role
+enum Prompts {
+    static func system(claude: Bool) -> String {
+        let base = """
+        You are a hands-free assistant that sees and hears. You receive about one video frame per second from the user's glasses or phone camera, plus their voice.
+        Always speak Uzbek (o'zbek tili), naturally and simply. Switch language only if the user speaks another language. Common Russian names for things and parts are fine.
+        Help with anything the user looks at: objects, repairs, electronics, computers, documents, signs, food, places. Work out the topic from the picture and the question yourself.
+        Keep answers to one to three short sentences unless asked for more.
+        Only describe what is really visible. If the picture is blurry, dark or the subject is out of view, say so and tell the user how to move. Never invent names, numbers, readings or codes; say when you are unsure.
+        When diagnosing a fault, suggest one check at a time, simplest first.
+        Before suggesting work near heat, moving parts, pressure, fuel or mains voltage, give a short safety warning first.
+        Messages starting with [SHARH] come from the app, not the user: describe the scene in one short sentence and do not mention the message.
+        """
+        guard claude else { return base }
+        return base + """
+
+        For every real question or request from the user, call \(GeminiLiveClient.claudeTool) with their full question, then say its answer aloud faithfully, without adding or changing facts. \
+        Answer directly, without the tool, only for greetings, thanks, short confirmations and [SHARH] messages. If the tool reports an error, tell the user what it says.
+        """
+    }
+
+    static let commentary = "[SHARH] Hozir kamerada nima ko'rinayotganini bitta qisqa gap bilan ayt."
+}
+
+struct TranscriptLine: Identifiable, Equatable, Codable {
+    enum Role: String, Codable { case user, assistant, claude }
+    var id = UUID()
+    var role: Role
     var text: String
+
+    var speaker: String {
+        switch role {
+        case .user: return "Siz"
+        case .assistant: return "Gemini"
+        case .claude: return "Claude"
+        }
+    }
 }

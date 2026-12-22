@@ -1,18 +1,39 @@
 import AVFoundation
 import UIKit
 
-/// Ko'zoynaksiz sinash uchun iPhone kamerasi.
+/// iPhone kamerasi: ko'zoynak kamerasi yopiq bo'lganda ham ko'rib turadi.
 final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     /// Asosiy oqimda chaqiriladi.
-    var onPreview: ((UIImage) -> Void)?
+    var onImage: ((UIImage) -> Void)?
     var onJPEG: ((Data) -> Void)?
+    var onFPS: ((Int) -> Void)?
 
-    private let session = AVCaptureSession()
+    let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "kozoynak.camera")
     private let context = CIContext()
     private let encoder = FrameEncoder()
+    private var meter = FPSMeter()
     private var configured = false
+    private var device: AVCaptureDevice?
     private var lastPreview = Date.distantPast
+
+    var hasTorch: Bool { device?.hasTorch ?? false }
+
+    func setTorch(_ on: Bool) {
+        queue.async {
+            guard let device = self.device, device.hasTorch, (try? device.lockForConfiguration()) != nil else { return }
+            device.torchMode = on ? .on : .off
+            device.unlockForConfiguration()
+        }
+    }
+
+    func setZoom(_ factor: CGFloat) {
+        queue.async {
+            guard let device = self.device, (try? device.lockForConfiguration()) != nil else { return }
+            device.ramp(toVideoZoomFactor: min(factor, device.activeFormat.videoMaxZoomFactor), withRate: 8)
+            device.unlockForConfiguration()
+        }
+    }
 
     func start() async throws {
         guard await AVCaptureDevice.requestAccess(for: .video) else {
@@ -39,7 +60,7 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         guard !configured else { return }
         session.beginConfiguration()
         defer { session.commitConfiguration() }
-        session.sessionPreset = .hd1280x720
+        session.sessionPreset = .hd1920x1080
         // Ovozni LiveAudio boshqaradi.
         session.automaticallyConfiguresApplicationAudioSession = false
 
@@ -54,10 +75,17 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
             throw Self.error("Kamera ochilmadi.")
         }
         session.addInput(input)
+        self.device = device
         session.addOutput(output)
         if let connection = output.connection(with: .video), connection.isVideoRotationAngleSupported(90) {
             connection.videoRotationAngle = 90
         }
+        // Qat'iy 30 fps: qorong'ida ham tizim tezlikni pasaytirmaydi.
+        try device.lockForConfiguration()
+        let frame = CMTime(value: 1, timescale: 30)
+        device.activeVideoMinFrameDuration = frame
+        device.activeVideoMaxFrameDuration = frame
+        device.unlockForConfiguration()
         configured = true
     }
 
@@ -65,7 +93,8 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
     ) {
         let now = Date()
-        guard now.timeIntervalSince(lastPreview) >= 0.1,
+        if let fps = meter.tick(now) { DispatchQueue.main.async { self.onFPS?(fps) } }
+        guard now.timeIntervalSince(lastPreview) >= 0.5,
               let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastPreview = now
         let frame = CIImage(cvPixelBuffer: pixels)
@@ -73,7 +102,7 @@ final class PhoneCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         let image = UIImage(cgImage: cg)
         let jpeg = encoder.encodeIfDue(image)
         DispatchQueue.main.async {
-            self.onPreview?(image)
+            self.onImage?(image)
             if let jpeg { self.onJPEG?(jpeg) }
         }
     }
