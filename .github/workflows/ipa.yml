@@ -12,7 +12,11 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, xcode-27]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     defaults:
       run:
@@ -50,6 +54,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: KozoynakAI
+          name: KozoynakAI-${{ matrix.runner }}
           path: ClaudeVision/ios/KozoynakAI.ipa
           if-no-files-found: error
