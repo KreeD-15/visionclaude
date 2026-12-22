@@ -16,6 +16,7 @@ final class SessionModel: ObservableObject {
     @Published private(set) var preview: UIImage?
     @Published private(set) var cameraStatus = ""
     @Published private(set) var micName = ""
+    @Published private(set) var micReady = false
     @Published private(set) var framesSent = 0
     @Published private(set) var transcript: [TranscriptLine] = []
     @Published var errorMessage: String?
@@ -62,6 +63,13 @@ final class SessionModel: ObservableObject {
         audio.onProblem = { [weak self] text in
             Task { @MainActor in self?.errorMessage = text }
         }
+        audio.onReady = { [weak self] ready in
+            Task { @MainActor in
+                guard let self, self.phase != .idle else { return }
+                self.micReady = ready
+                if ready { self.micName = self.audio.inputName }
+            }
+        }
         client.onEvent = { [weak self] in self?.handle($0) }
     }
 
@@ -96,13 +104,16 @@ final class SessionModel: ObservableObject {
 
         do {
             // Tartib muhim: avval ovoz yo'li (HFP), keyin kamera.
-            try audio.start(useGlassesMic: useGlassesMic)
+            try await audio.start(useGlassesMic: useGlassesMic)
             micName = audio.inputName
+        } catch is CancellationError {
+            return
         } catch {
             stop()
             errorMessage = "Ovoz: \(error.localizedDescription)"
             return
         }
+        guard phase == .connecting else { return }
         client.connect(.init(apiKey: apiKey, model: model.rawValue, systemPrompt: mode.systemPrompt))
         await startCamera()
     }
@@ -116,6 +127,7 @@ final class SessionModel: ObservableObject {
         preview = nil
         cameraStatus = ""
         lineOpen = false
+        micReady = false
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
@@ -127,14 +139,21 @@ final class SessionModel: ObservableObject {
     }
 
     private func startCamera() async {
-        switch source {
-        case .glasses:
+        // Ko'zoynak kamerasi Meta'da ro'yxatdan o'tmagan bo'lsa, suhbat kamerasiz qolmasin.
+        let useGlasses = source == .glasses && glasses.isRegistered
+        switch useGlasses {
+        case true:
             glasses.start()
-        case .phone:
+        case false:
             do {
                 try await phone.start()
-                if phase == .idle { phone.stop() } else { cameraStatus = "iPhone kamerasi ko'ryapti" }
+                if phase == .idle { phone.stop() } else {
+                    cameraStatus = source == .glasses
+                        ? "Ko'zoynak kamerasi ulanmagan, iPhone ko'ryapti"
+                        : "iPhone kamerasi ko'ryapti"
+                }
             } catch {
+                cameraStatus = "Kamera ochilmadi"
                 errorMessage = error.localizedDescription
             }
         }

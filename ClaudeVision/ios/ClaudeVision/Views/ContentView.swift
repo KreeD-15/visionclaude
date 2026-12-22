@@ -134,7 +134,9 @@ struct ContentView: View {
         switch session.phase {
         case .idle: return "Tayyor"
         case .connecting: return "Ulanmoqda"
-        case .live: return session.isMuted ? "Mikrofon o'chiq" : "Eshityapman"
+        case .live:
+            if session.isMuted { return "Mikrofon o'chiq" }
+            return session.micReady ? "Eshityapman" : "Mikrofon ulanmoqda"
         }
     }
 
@@ -142,7 +144,7 @@ struct ContentView: View {
         switch session.phase {
         case .idle: return .gray
         case .connecting: return .yellow
-        case .live: return session.isMuted ? .orange : .green
+        case .live: return session.isMuted || !session.micReady ? .orange : .green
         }
     }
 }
