@@ -25,10 +25,10 @@ struct HomeView: View {
             lenses
             Spacer(minLength: 24)
 
-            Text("Qarang va so'rang")
+            Text("Ko'rsating, so'rang, buyuring")
                 .font(.system(size: 34, weight: .bold)).fontWidth(.expanded)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Nimani ko'rsatsangiz, shu haqida o'zbekcha gaplashadi.")
+            Text("Istalgan savolga javob beradi, eslatma qo'yadi, yo'l ochadi, qo'ng'iroqni tayyorlaydi.")
                 .font(.body).foregroundStyle(Theme.mist.opacity(0.75))
                 .padding(.top, 8)
 

@@ -9,7 +9,7 @@ enum FrameSource: String {
 @MainActor
 final class SessionModel: ObservableObject {
     enum Phase { case idle, connecting, live }
-    enum Activity: Equatable { case connecting, micConnecting, muted, listening, thinking, speaking }
+    enum Activity: Equatable { case connecting, micConnecting, muted, listening, thinking, acting, speaking }
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var preview: UIImage?
@@ -21,6 +21,7 @@ final class SessionModel: ObservableObject {
     @Published private(set) var level: Double = 0
     @Published private(set) var isSpeaking = false
     @Published private(set) var isThinking = false
+    @Published private(set) var isActing = false
     @Published private(set) var transcript: [TranscriptLine] = []
     @Published var notice: String?
     @Published var isMuted = false { didSet { if isMuted { client.endAudioStream() } } }
@@ -33,6 +34,8 @@ final class SessionModel: ObservableObject {
     @AppStorage("model") var model: LiveModel = .flash31
     @AppStorage("claudeModel") var claudeModel: ClaudeModel = .sonnet
     @AppStorage("voice") var voice: Voice = .charon
+    @AppStorage("pause") var pause: Pause = .normal
+    @AppStorage("webSearch") var webSearch = true
     @AppStorage("commentary") var commentary = false
     @Published private(set) var geminiKey = KeychainStore.load(.gemini)
     @Published private(set) var claudeKey = KeychainStore.load(.claude)
@@ -40,12 +43,14 @@ final class SessionModel: ObservableObject {
     let glasses = GlassesCamera()
     let phone = PhoneCamera()
     let history = History()
+    let memory: Memory
+    private let agent: AgentTools
     private let client = GeminiLiveClient()
     private let audio = LiveAudio()
 
     private var watch: AnyCancellable?
     private var ticker: Task<Void, Never>?
-    private var claudeTasks: [String: Task<Void, Never>] = [:]
+    private var toolTasks: [String: Task<Void, Never>] = [:]
     private var claudeTurns: [ClaudeClient.Turn] = []
     /// Claude javobi matnda to'liq chiqadi, Gemini uni o'qiyotganda takrorlamaymiz.
     private var readingClaude = false
@@ -58,12 +63,17 @@ final class SessionModel: ObservableObject {
     var activity: Activity {
         if phase != .live { return .connecting }
         if isThinking { return .thinking }
+        if isActing { return .acting }
         if isSpeaking { return .speaking }
         if isMuted { return .muted }
         return micReady ? .listening : .micConnecting
     }
 
     init() {
+        let memory = Memory()
+        self.memory = memory
+        agent = AgentTools(memory: memory)
+        agent.onCamera = { [weak self] torch, zoom in self?.controlCamera(torch: torch, zoom: zoom) ?? "Kamera yopiq." }
         watch = glasses.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
 
         glasses.onImage = { [weak self] image in self?.receive(image, from: .glasses) }
@@ -87,6 +97,8 @@ final class SessionModel: ObservableObject {
                 MainActor.assumeIsolated {
                     guard let self, self.phase != .idle, !self.isMuted else { return }
                     self.smoothedLevel = max(level, self.smoothedLevel * 0.8)
+                    // Gapirayotganda jonli sharh gapni bo'lmasin.
+                    if level > 0.15 { self.lastTalk = Date() }
                     self.client.sendAudio(data)
                 }
             }
@@ -146,8 +158,9 @@ final class SessionModel: ObservableObject {
         guard phase == .connecting else { return }
         client.connect(.init(
             apiKey: geminiKey, model: model.rawValue,
-            systemPrompt: Prompts.system(claude: brain == .claude),
-            voice: voice.rawValue, usesClaude: brain == .claude))
+            systemPrompt: Prompts.system(claude: brain == .claude, context: Prompts.context(notes: memory.notes)),
+            voice: voice.rawValue, usesClaude: brain == .claude, tools: AgentTools.declarations,
+            webSearch: webSearch && brain == .gemini, pauseMs: pause.rawValue))
         startTicker()
         await startCamera()
     }
@@ -157,8 +170,8 @@ final class SessionModel: ObservableObject {
         phase = .idle
         ticker?.cancel()
         ticker = nil
-        claudeTasks.values.forEach { $0.cancel() }
-        claudeTasks = [:]
+        toolTasks.values.forEach { $0.cancel() }
+        toolTasks = [:]
         client.disconnect()
         audio.stop()
         glasses.stop()
@@ -176,6 +189,7 @@ final class SessionModel: ObservableObject {
         micReady = false
         isSpeaking = false
         isThinking = false
+        isActing = false
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
@@ -268,7 +282,7 @@ final class SessionModel: ObservableObject {
 
     /// Jonli sharh: jimlik bo'lsa va manzara o'zgargan bo'lsa, ko'rganini o'zi aytadi.
     private func commentIfNeeded() {
-        guard commentary, phase == .live, !isThinking, !isSpeaking, let latest,
+        guard commentary, phase == .live, !isThinking, !isActing, !isSpeaking, let latest,
               Date().timeIntervalSince(lastTalk) > 5, scene.isNew(latest) else { return }
         lastTalk = Date()
         client.sendText(Prompts.commentary)
@@ -287,11 +301,11 @@ final class SessionModel: ObservableObject {
             append(.user, text)
         case .assistantText(let text):
             if !readingClaude { append(.assistant, text) }
-        case .toolCall(let id, let name, let question):
-            askClaude(id: id, name: name, question: question)
+        case .toolCall(let call):
+            if call.name == GeminiLiveClient.claudeTool { askClaude(call) } else { act(call) }
         case .toolCancelled(let ids):
-            ids.forEach { claudeTasks.removeValue(forKey: $0)?.cancel() }
-            isThinking = !claudeTasks.isEmpty
+            ids.forEach { toolTasks.removeValue(forKey: $0)?.cancel() }
+            if toolTasks.isEmpty { isThinking = false; isActing = false }
         case .interrupted:
             audio.stopPlayback()
             lineOpen = false
@@ -301,27 +315,56 @@ final class SessionModel: ObservableObject {
             readingClaude = false
         case .reconnecting:
             if phase == .live { phase = .connecting }
+        case .limited:
+            if webSearch && brain == .gemini { notice = "Bu kalit bilan internet qidiruvi ochilmadi, qidiruvsiz davom etaman." }
         case .failed(let text):
             stop()
             notice = text
         }
     }
 
-    private func askClaude(id: String, name: String, question: String) {
+    /// Eslatma, taymer, qo'ng'iroq va boshqa ishlar.
+    private func act(_ call: ToolCall) {
+        isActing = true
+        toolTasks[call.id] = Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.agent.run(call)
+            guard !Task.isCancelled, self.phase != .idle else { return }
+            self.toolTasks[call.id] = nil
+            if self.toolTasks.isEmpty { self.isActing = false }
+            if let receipt = outcome.receipt {
+                self.lineOpen = false
+                self.append(.action, receipt)
+                self.lineOpen = false
+            }
+            self.client.sendToolResponse(id: call.id, name: call.name, result: outcome.result)
+        }
+    }
+
+    private func controlCamera(torch: Bool?, zoom: Bool?) -> String {
+        guard activeSource == .phone else { return "Xato: chiroq va kattalashtirish faqat iPhone kamerasida ishlaydi." }
+        if let torch { self.torch = torch }
+        if let zoom { zoomed = zoom }
+        return "Bajarildi."
+    }
+
+    private func askClaude(_ call: ToolCall) {
+        let id = call.id, name = call.name, question = call.text("question")
+        let context = Prompts.context(notes: memory.notes)
         isThinking = true
         let claude = ClaudeClient(apiKey: claudeKey, model: claudeModel.rawValue)
         let photo = latest.map { FrameEncoder.jpeg($0, maxSide: 1_568, quality: 0.8) }
         let turns = claudeTurns
-        claudeTasks[id] = Task { [weak self] in
+        toolTasks[id] = Task { [weak self] in
             let result: Result<String, Error>
             do {
-                result = .success(try await claude.ask(question, jpeg: photo, history: turns))
+                result = .success(try await claude.ask(question, jpeg: photo, history: turns, context: context))
             } catch {
                 result = .failure(error)
             }
             guard let self, !Task.isCancelled, self.phase != .idle else { return }
-            self.claudeTasks[id] = nil
-            self.isThinking = !self.claudeTasks.isEmpty
+            self.toolTasks[id] = nil
+            self.isThinking = false
             switch result {
             case .success(let answer):
                 self.claudeTurns.append(.init(question: question, answer: answer))

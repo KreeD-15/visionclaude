@@ -42,6 +42,7 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>fb-viewapp</string>
+		<string>yandexmaps</string>
 	</array>
 	<key>UISupportedExternalAccessoryProtocols</key>
 	<array>
@@ -78,5 +79,13 @@
 			<true/>
 		</dict>
 	</dict>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Aytgan eslatmalaringizni qo'shish uchun kerak.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Kalendaringizga yozish va kunlik rejangizni aytish uchun kerak.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Ismini aytgan odamingiz raqamini topish uchun kerak.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Turgan joyingizdagi ob-havo va yaqin joylar uchun kerak.</string>
 </dict>
 </plist>

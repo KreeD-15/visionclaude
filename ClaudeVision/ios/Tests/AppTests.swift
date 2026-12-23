@@ -109,6 +109,13 @@ final class ClaudeTests: XCTestCase {
         }
     }
 
+    func testOnlyTheAnswerAfterSearchIsRead() async throws {
+        StubProtocol.status = 200
+        StubProtocol.reply = Data(#"{"stop_reason":"end_turn","content":[{"type":"text","text":"Qarayman."},{"type":"web_search_tool_result","content":[]},{"type":"text","text":"Bugun "},{"type":"text","text":"quyoshli."}]}"#.utf8)
+        let answer = try await client().ask("Ob-havo?", jpeg: nil, history: [])
+        XCTAssertEqual(answer, "Bugun quyoshli.")
+    }
+
     func testBodyHasPhotoAndHistory() throws {
         let body = ClaudeClient.body(
             model: "m", question: "Yangi", jpeg: Data([1, 2]), history: [.init(question: "Eski", answer: "Javob")])
@@ -164,6 +171,14 @@ final class FakeGemini {
     }
 
     func drop() { connection?.cancel() }
+
+    func refuse() {
+        let metadata = NWProtocolWebSocket.Metadata(opcode: .close)
+        metadata.closeCode = .protocolCode(.policyViolation)
+        connection?.send(
+            content: Data("search not allowed".utf8),
+            contentContext: .init(identifier: "c", metadata: [metadata]), completion: .idempotent)
+    }
 }
 
 @MainActor
@@ -204,9 +219,9 @@ final class GeminiTests: XCTestCase {
                 } else {
                     reconnected.fulfill()
                 }
-            case .toolCall(let id, let name, let question):
-                XCTAssertEqual(question, "Bu nima?")
-                client.sendToolResponse(id: id, name: name, result: "Bu motor.")
+            case .toolCall(let call):
+                XCTAssertEqual(call.text("question"), "Bu nima?")
+                client.sendToolResponse(id: call.id, name: call.name, result: "Bu motor.")
             case .assistantText(let part): text += part
             case .audio(let data):
                 XCTAssertEqual(data.count, 4)
@@ -242,5 +257,79 @@ final class GeminiTests: XCTestCase {
         let file = URL.temporaryDirectory.appending(path: "\(UUID()).json")
         History(file: file).add([TranscriptLine(role: .user, text: "Salom")])
         XCTAssertEqual(History(file: file).items.first?.title, "Salom")
+    }
+}
+
+@MainActor
+final class AgentTests: XCTestCase {
+    private func setup(full: Bool) -> [String: Any] {
+        GeminiLiveClient.setup(.init(
+            apiKey: "", model: "gemini-3.1-flash-live-preview", systemPrompt: "", usesClaude: true,
+            tools: AgentTools.declarations, webSearch: true, pauseMs: 2_200), handle: nil, full: full)
+    }
+
+    func testSetupOffersSearchToolsAndPatientListening() throws {
+        let value = setup(full: true)
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(value))
+        let tools = try XCTUnwrap(value["tools"] as? [[String: Any]])
+        XCTAssertNotNil(tools.first?["googleSearch"])
+        let names = (tools.last?["functionDeclarations"] as? [[String: Any]])?.compactMap { $0["name"] as? String } ?? []
+        XCTAssertEqual(names.count, AgentTools.declarations.count + 1)
+        XCTAssertTrue(names.contains("set_reminder") && names.contains("ask_claude"))
+        let vad = (value["realtimeInputConfig"] as? [String: Any])?["automaticActivityDetection"] as? [String: Any]
+        XCTAssertEqual(vad?["silenceDurationMs"] as? Int, 2_200)
+        XCTAssertNil((setup(full: false)["tools"] as? [[String: Any]])?.first?["googleSearch"])
+    }
+
+    /// Ulanish tugamasdan aytilgan gap yo'qolmaydi, qidiruv rad etilsa ham suhbat ochiladi.
+    func testEarlySpeechIsKeptAndSearchRefusalFallsBack() async throws {
+        let server = try FakeGemini()
+        let port = await server.start()
+        let heard = expectation(description: "erta gap yetib keldi")
+        var setups = 0
+        server.onMessage = { json, server in
+            if json["setup"] != nil {
+                setups += 1
+                if setups == 1 { server.refuse() } else { server.send(#"{"setupComplete":{}}"#) }
+            }
+            if let audio = (json["realtimeInput"] as? [String: Any])?["audio"] as? [String: Any] {
+                XCTAssertEqual(audio["data"] as? String, Data([7, 7]).base64EncodedString())
+                heard.fulfill()
+            }
+        }
+        let client = GeminiLiveClient()
+        var limited = false
+        client.onEvent = {
+            if case .limited = $0 { limited = true }
+            if case .failed(let text) = $0 { XCTFail(text) }
+        }
+        client.connect(.init(
+            apiKey: "k", model: "m", systemPrompt: "", webSearch: true, endpoint: "ws://127.0.0.1:\(port)/live"))
+        client.sendAudio(Data([7, 7]))
+        await fulfillment(of: [heard], timeout: 20)
+        XCTAssertTrue(limited)
+        client.disconnect()
+        server.listener.cancel()
+    }
+
+    func testDatesAndNumbers() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Tashkent")!
+        XCTAssertEqual(AgentTools.date("2026-12-24T09:30", calendar: calendar)?.timeIntervalSince1970, 1_798_086_600)
+        XCTAssertNil(AgentTools.date("ertaga"))
+        XCTAssertEqual(AgentTools.digits("+998 90 123-45-67"), "+998901234567")
+        XCTAssertNil(AgentTools.digits("Akmal 2"))
+    }
+
+    func testMemoryAndPastReminder() async {
+        let memory = Memory(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let agent = AgentTools(memory: memory)
+        _ = await agent.run(.init(id: "1", name: "remember", args: ["note": "Mashinam Cobalt"]))
+        XCTAssertTrue(Prompts.context(notes: memory.notes).contains("Cobalt"))
+        _ = await agent.run(.init(id: "2", name: "forget", args: ["text": "cobalt"]))
+        XCTAssertTrue(memory.notes.isEmpty)
+        let past = await agent.run(.init(id: "3", name: "set_reminder", args: ["title": "x", "time": "2020-01-01T10:00"]))
+        XCTAssertTrue(past.result.hasPrefix("Xato"))
+        XCTAssertNil(past.receipt)
     }
 }

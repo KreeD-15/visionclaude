@@ -21,6 +21,7 @@ struct SettingsView: View {
                     claudeSection
                     glassesSection
                     voiceSection
+                    MemorySection(memory: session.memory)
                 }
                 .listRowBackground(Theme.lens)
             }
@@ -110,12 +111,16 @@ struct SettingsView: View {
             Picker("Ovoz", selection: $session.voice) {
                 ForEach(Voice.allCases) { Text($0.title).tag($0) }
             }
+            Picker("Gapni kutish", selection: $session.pause) {
+                ForEach(Pause.allCases) { Text($0.title).tag($0) }
+            }
+            Toggle("Internetdan qidirish", isOn: $session.webSearch)
             Toggle("Ko'zoynak mikrofoni", isOn: $session.useGlassesMic)
             Toggle("Jonli sharh", isOn: $session.commentary)
         } header: {
             Text("Suhbat")
         } footer: {
-            Text("Jonli sharh yoqilsa, manzara o'zgarganda ko'rganini so'ramasangiz ham aytadi.")
+            Text("Gapingizni tugatmasdan javob bersa, uzoqroq kutishni tanlang. Jonli sharh yoqilsa, manzara o'zgarganda ko'rganini so'ramasangiz ham aytadi.")
         }
     }
 
@@ -182,6 +187,24 @@ struct SettingsView: View {
         glassesError = nil
         Task { @MainActor in
             do { try await action() } catch { glassesError = error.localizedDescription }
+        }
+    }
+}
+
+private struct MemorySection: View {
+    @ObservedObject var memory: Memory
+
+    var body: some View {
+        Section {
+            if memory.notes.isEmpty {
+                Text("Hali hech narsa yo'q").foregroundStyle(.secondary)
+            }
+            ForEach(memory.notes, id: \.self) { Text($0) }
+                .onDelete(perform: memory.remove)
+        } header: {
+            Text("Eslab qolganlari")
+        } footer: {
+            Text("\"Eslab qol\" desangiz, shu yerga yoziladi va har suhbatda ishlatiladi. O'chirish uchun chapga suring.")
         }
     }
 }

@@ -11,9 +11,11 @@ final class GeminiLiveClient {
         case assistantText(String)
         case interrupted
         case turnComplete
-        case toolCall(id: String, name: String, question: String)
+        case toolCall(ToolCall)
         case toolCancelled([String])
         case reconnecting
+        /// Kalit qo'shimcha imkoniyatlarni qabul qilmadi, ularsiz ulandik.
+        case limited
         case failed(String)
     }
 
@@ -24,6 +26,10 @@ final class GeminiLiveClient {
         var voice = "Charon"
         /// Savollarni Claude'ga uzatish uchun vosita beriladi.
         var usesClaude = false
+        var tools: [[String: Any]] = []
+        var webSearch = false
+        /// Gapdan keyin shuncha jimlik bo'lsa, gap tugadi deb hisoblanadi.
+        var pauseMs = 1_300
         var endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     }
 
@@ -40,6 +46,11 @@ final class GeminiLiveClient {
     private var attempts = 0
     private var isReady = false
     private var pendingVideo = false
+    /// Ulanish yo'q paytda aytilgan gap yo'qolmasligi uchun navbat, ko'pi bilan 8 soniya.
+    private var waitingAudio: [Data] = []
+    private var waitingBytes = 0
+    /// false bo'lsa, qidiruv va til ko'rsatmalarisiz ulanamiz.
+    private var fullFeatures = true
 
     /// Kalitni bepul tekshiradi: faqat modellar ro'yxatini so'raydi.
     static func checkKey(_ key: String) async throws {
@@ -60,11 +71,14 @@ final class GeminiLiveClient {
         self.config = config
         attempts = 0
         resumeHandle = nil
+        fullFeatures = true
         open()
     }
 
     func disconnect() {
         config = nil
+        waitingAudio = []
+        waitingBytes = 0
         reconnectTask?.cancel()
         reconnectTask = nil
         closeSocket()
@@ -73,7 +87,13 @@ final class GeminiLiveClient {
     // MARK: - Yuborish
 
     func sendAudio(_ pcm16k: Data) {
-        guard isReady else { return }
+        guard isReady else {
+            guard config != nil else { return }
+            waitingAudio.append(pcm16k)
+            waitingBytes += pcm16k.count
+            while waitingBytes > 8 * 32_000, !waitingAudio.isEmpty { waitingBytes -= waitingAudio.removeFirst().count }
+            return
+        }
         send(["realtimeInput": ["audio": [
             "data": pcm16k.base64EncodedString(), "mimeType": "audio/pcm;rate=16000",
         ]]])
@@ -122,7 +142,7 @@ final class GeminiLiveClient {
         socket = task
         task.resume()
 
-        send(["setup": Self.setup(config, handle: resumeHandle)])
+        send(["setup": Self.setup(config, handle: resumeHandle, full: fullFeatures)])
         setupTimer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 12_000_000_000)
             guard let self, !Task.isCancelled, self.socket === task, !self.isReady else { return }
@@ -144,7 +164,7 @@ final class GeminiLiveClient {
         }
     }
 
-    static func setup(_ config: Config, handle: String?) -> [String: Any] {
+    static func setup(_ config: Config, handle: String?, full: Bool = true) -> [String: Any] {
         var setup: [String: Any] = [
             "model": "models/\(config.model)",
             "generationConfig": [
@@ -152,29 +172,41 @@ final class GeminiLiveClient {
                 "speechConfig": ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": config.voice]]],
             ] as [String: Any],
             "systemInstruction": ["parts": [["text": config.systemPrompt]]],
-            "inputAudioTranscription": [String: Any](),
+            "inputAudioTranscription": full ? ["languageCodes": ["uz", "ru", "en"]] : [String: [String]](),
             "outputAudioTranscription": [String: Any](),
+            // Odam o'ylab to'xtasa ham gapi bo'linmasin: oxirigacha eshitamiz.
+            "realtimeInputConfig": ["automaticActivityDetection": [
+                "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                "prefixPaddingMs": 300,
+                "silenceDurationMs": config.pauseMs,
+            ] as [String: Any]],
             // Video bilan sessiya aks holda 2 daqiqada tugaydi.
             "contextWindowCompression": ["slidingWindow": [String: Any]()],
             "sessionResumption": handle.map { ["handle": $0] } ?? [String: String](),
         ]
+        var functions = config.tools
         if config.usesClaude {
-            var tool: [String: Any] = [
+            functions.append([
                 "name": claudeTool,
-                "description": "Asks a stronger expert model that also sees the current camera photo. Returns the answer to read aloud.",
+                "description": "Asks a stronger expert model that also sees the current camera photo and can search the web. Returns the answer to read aloud.",
                 "parameters": [
                     "type": "OBJECT",
                     "properties": ["question": [
                         "type": "STRING",
-                        "description": "The user's full question in their own language, with any context needed to answer it.",
+                        "description": "Everything the user asked in this turn, complete and in their own language, with any context needed to answer it.",
                     ]],
                     "required": ["question"],
                 ] as [String: Any],
-            ]
-            // 3.1 faqat ketma-ket chaqiradi va bu maydonni tanimaydi.
-            if config.model.contains("3.8") { tool["behavior"] = "BLOCKING" }
-            setup["tools"] = [["functionDeclarations": [tool]]]
+            ])
         }
+        // 3.1 faqat ketma-ket chaqiradi va bu maydonni tanimaydi.
+        if config.model.contains("3.8") {
+            functions = functions.map { $0.merging(["behavior": "BLOCKING"]) { $1 } }
+        }
+        var tools: [[String: Any]] = []
+        if config.webSearch && full { tools.append(["googleSearch": [String: Any]()]) }
+        if !functions.isEmpty { tools.append(["functionDeclarations": functions]) }
+        if !tools.isEmpty { setup["tools"] = tools }
         return setup
     }
 
@@ -193,7 +225,17 @@ final class GeminiLiveClient {
     private func handleDrop(task: URLSessionWebSocketTask, error: Error) {
         let code = task.closeCode.rawValue
         let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let wasReady = isReady
         closeSocket()
+
+        // Ba'zi kalit va modellar qidiruvni qabul qilmaydi. Suhbat baribir ishlasin.
+        let badKey = reason.localizedCaseInsensitiveContains("api key")
+        if !wasReady, fullFeatures, !badKey, (1007...1011).contains(code) {
+            fullFeatures = false
+            onEvent?(.limited)
+            open()
+            return
+        }
 
         // 1007/1008: kalit, model yoki limit xatosi. Qayta urinish foyda bermaydi.
         if (code == 1007 || code == 1008) && resumeHandle == nil {
@@ -235,6 +277,10 @@ final class GeminiLiveClient {
             isReady = true
             attempts = 0
             onEvent?(.ready)
+            let waiting = waitingAudio
+            waitingAudio = []
+            waitingBytes = 0
+            waiting.forEach(sendAudio)
         }
         if let update = json["sessionResumptionUpdate"] as? [String: Any],
            update["resumable"] as? Bool == true,
@@ -244,8 +290,7 @@ final class GeminiLiveClient {
         if let calls = (json["toolCall"] as? [String: Any])?["functionCalls"] as? [[String: Any]] {
             for call in calls {
                 guard let id = call["id"] as? String, let name = call["name"] as? String else { continue }
-                let question = (call["args"] as? [String: Any])?["question"] as? String ?? ""
-                onEvent?(.toolCall(id: id, name: name, question: question))
+                onEvent?(.toolCall(ToolCall(id: id, name: name, args: call["args"] as? [String: Any] ?? [:])))
             }
         }
         if let ids = (json["toolCallCancellation"] as? [String: Any])?["ids"] as? [String] {

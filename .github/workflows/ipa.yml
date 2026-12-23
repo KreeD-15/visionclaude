@@ -82,7 +82,7 @@ jobs:
           for S in home live settings; do
             SIMCTL_CHILD_DEMO=$S xcrun simctl launch --terminate-running-process "$UDID" com.kreed15.kozoynakai
             sleep 12
-            xcrun simctl io "$UDID" screenshot "$S.png"
+            xcrun simctl io "$UDID" screenshot "$S.png" || xcrun simctl io "$UDID" screenshot --display=1 "$S.png"
             sips -Z 1100 -s format jpeg -s formatOptions 60 "$S.png" --out "$S.jpg" > /dev/null
             echo "SHOT-$S:$(base64 -i "$S.jpg" | tr -d '\n')"
           done

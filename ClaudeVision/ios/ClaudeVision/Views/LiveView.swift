@@ -192,6 +192,7 @@ struct LiveView: View {
         case .muted: return "Mikrofon o'chiq"
         case .listening: return "Eshityapman"
         case .thinking: return "Claude o'ylayapti"
+        case .acting: return "Bajaryapman"
         case .speaking: return "Gapiryapman"
         }
     }
@@ -204,7 +205,7 @@ struct LiveView: View {
 
     private var voiceColor: Color {
         switch session.activity {
-        case .speaking, .thinking: return Theme.marigold
+        case .speaking, .thinking, .acting: return Theme.marigold
         case .listening: return Theme.sky
         default: return Theme.rim
         }
@@ -212,7 +213,7 @@ struct LiveView: View {
 
     private var voiceLevel: Double {
         switch session.activity {
-        case .speaking, .thinking: return 0.8
+        case .speaking, .thinking, .acting: return 0.8
         case .listening: return session.level
         default: return 0
         }
