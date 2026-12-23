@@ -391,3 +391,79 @@ final class GuideTests: XCTestCase {
         XCTAssertTrue(GeminiLiveClient.explain("You exceeded your current quota").contains("limiti tugadi"))
     }
 }
+
+final class SpeechTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_000)
+
+    func testAppDoesNotInterruptItselfButPersonCan() {
+        var gate = EchoGate(threshold: 0.35)
+        let sound = Data([1, 1]), silence = Data(count: 2)
+        for i in 0..<20 {
+            XCTAssertEqual(gate.pass(sound, level: 0.2, speaking: true, now: start.addingTimeInterval(Double(i) / 10)), [silence])
+        }
+        XCTAssertEqual(gate.pass(sound, level: 0.7, speaking: true, now: start.addingTimeInterval(3)), [silence])
+        XCTAssertEqual(gate.pass(sound, level: 0.7, speaking: true, now: start.addingTimeInterval(3.1)), [silence])
+        // Gapning boshi ham birga ketadi.
+        XCTAssertEqual(gate.pass(sound, level: 0.7, speaking: true, now: start.addingTimeInterval(3.2)).count, 4)
+        XCTAssertEqual(gate.pass(sound, level: 0.3, speaking: true, now: start.addingTimeInterval(3.3)), [sound])
+        XCTAssertEqual(gate.pass(sound, level: 0.01, speaking: false, now: start.addingTimeInterval(9)), [sound])
+    }
+
+    func testSteadyNoiseIsNotSpeech() {
+        var meter = VoiceMeter()
+        var last = true
+        for _ in 0..<600 { last = meter.isSpeech(0.3) }
+        XCTAssertFalse(last, "ustaxona shovqini gap emas")
+        XCTAssertTrue(meter.isSpeech(0.9))
+    }
+
+    func testLateUserTextStaysAboveReply() {
+        var talk = Transcript()
+        talk.say("Bu ")
+        talk.hear("Bu ")
+        talk.say("printer.")
+        talk.hear("nima?")
+        XCTAssertEqual(talk.lines.map(\.text), ["Bu nima?", "Bu printer."])
+        talk.endTurn()
+        talk.hear("Rahmat")
+        XCTAssertEqual(talk.lines.count, 3)
+    }
+}
+
+@MainActor
+final class RenewalTests: XCTestCase {
+    /// Server ulanishni yangilaganda gap kesilmaydi va tayyor natija yo'qolmaydi.
+    func testRenewalWaitsForSpeechAndKeepsToolResult() async throws {
+        let server = try FakeGemini()
+        let port = await server.start()
+        let client = GeminiLiveClient()
+        var busy = true
+        var setups = 0
+        var renewedWhileBusy = false
+        let delivered = expectation(description: "natija yetib keldi")
+        client.isBusy = { busy }
+        server.onMessage = { json, server in
+            if json["setup"] != nil {
+                setups += 1
+                if setups == 2, busy { renewedWhileBusy = true }
+                server.send(#"{"setupComplete":{}}"#)
+                if setups == 1 { server.send(#"{"goAway":{"timeLeft":"30s"}}"#) }
+            }
+            if let text = (json["realtimeInput"] as? [String: Any])?["text"] as? String {
+                XCTAssertEqual(text, "[NATIJA] set_timer: Qo'yildi")
+                delivered.fulfill()
+            }
+        }
+        client.onEvent = { event in
+            if case .reconnecting = event { client.sendToolResponse(id: "1", name: "set_timer", result: "Qo'yildi") }
+        }
+        client.connect(.init(apiKey: "k", model: "m", systemPrompt: "", endpoint: "ws://127.0.0.1:\(port)/live"))
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertEqual(setups, 1)
+        busy = false
+        await fulfillment(of: [delivered], timeout: 15)
+        XCTAssertFalse(renewedWhileBusy)
+        client.disconnect()
+        server.listener.cancel()
+    }
+}

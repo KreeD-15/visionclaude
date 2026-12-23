@@ -49,6 +49,11 @@ final class GeminiLiveClient {
     /// Ulanish yo'q paytda aytilgan gap yo'qolmasligi uchun navbat, ko'pi bilan 8 soniya.
     private var waitingAudio: [Data] = []
     private var waitingBytes = 0
+    /// Aloqa uzilganda tayyor bo'lgan natijalar.
+    private var waitingResults: [String] = []
+    private var farewell: Task<Void, Never>?
+    /// Kimdir gapirayotgan yoki ish ketayotgan payt: rejali qayta ulanish kutib turadi.
+    var isBusy: (() -> Bool)?
     /// false bo'lsa, qidiruv va til ko'rsatmalarisiz ulanamiz.
     private var fullFeatures = true
 
@@ -77,6 +82,7 @@ final class GeminiLiveClient {
 
     func disconnect() {
         config = nil
+        waitingResults = []
         waitingAudio = []
         waitingBytes = 0
         reconnectTask?.cancel()
@@ -114,7 +120,10 @@ final class GeminiLiveClient {
     }
 
     func sendToolResponse(id: String, name: String, result: String) {
-        guard isReady else { return }
+        guard isReady else {
+            waitingResults.append("[NATIJA] \(name): \(result)")
+            return
+        }
         send(["toolResponse": ["functionResponses": [
             ["id": id, "name": name, "response": ["result": result]],
         ]]])
@@ -177,7 +186,8 @@ final class GeminiLiveClient {
             // Odam o'ylab to'xtasa ham gapi bo'linmasin: oxirigacha eshitamiz.
             "realtimeInputConfig": ["automaticActivityDetection": [
                 "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
-                "prefixPaddingMs": 300,
+                // "Ha", "bo'ldi" kabi qisqa so'zlar ham eshitilsin.
+                "prefixPaddingMs": 80,
                 "silenceDurationMs": config.pauseMs,
             ] as [String: Any]],
             // Video bilan sessiya aks holda 2 daqiqada tugaydi.
@@ -213,6 +223,8 @@ final class GeminiLiveClient {
     private func closeSocket() {
         setupTimer?.cancel()
         setupTimer = nil
+        farewell?.cancel()
+        farewell = nil
         isReady = false
         pendingVideo = false
         receiveTask?.cancel()
@@ -289,6 +301,9 @@ final class GeminiLiveClient {
             waitingAudio = []
             waitingBytes = 0
             waiting.forEach(sendAudio)
+            let results = waitingResults
+            waitingResults = []
+            results.forEach(sendText)
         }
         if let update = json["sessionResumptionUpdate"] as? [String: Any],
            update["resumable"] as? Bool == true,
@@ -307,10 +322,26 @@ final class GeminiLiveClient {
         if let content = json["serverContent"] as? [String: Any] {
             handleContent(content)
         }
-        if json["goAway"] != nil {
-            // Server ulanishni yopmoqchi: suhbatni saqlab, yangisini ochamiz.
-            closeSocket()
-            scheduleReconnect(after: 0.1)
+        if let notice = json["goAway"] as? [String: Any] { leave(Self.seconds(notice["timeLeft"])) }
+    }
+
+    static func seconds(_ value: Any?) -> Double {
+        Double((value as? String ?? "").replacingOccurrences(of: "s", with: "")) ?? 5
+    }
+
+    /// Server ulanishni yopmoqchi. Gapni o'rtasidan kesmay, jimlikda yangisini ochamiz.
+    private func leave(_ timeLeft: Double) {
+        guard farewell == nil, let task = socket else { return }
+        let deadline = Date().addingTimeInterval(max(0, timeLeft - 2))
+        farewell = Task { [weak self] in
+            while Date() < deadline, self?.isBusy?() == true {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if Task.isCancelled { return }
+            }
+            guard let self, self.socket === task else { return }
+            self.farewell = nil
+            self.closeSocket()
+            self.scheduleReconnect(after: 0.1)
         }
     }
 

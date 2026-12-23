@@ -20,9 +20,12 @@ final class SessionModel: ObservableObject {
     @Published private(set) var micReady = false
     @Published private(set) var level: Double = 0
     @Published private(set) var isSpeaking = false
-    @Published private(set) var isThinking = false
-    @Published private(set) var isActing = false
-    @Published private(set) var transcript: [TranscriptLine] = []
+    @Published private var claudeCalls: Set<String> = []
+    @Published private var actionCalls: Set<String> = []
+    var isThinking: Bool { !claudeCalls.isEmpty }
+    var isActing: Bool { !actionCalls.isEmpty }
+    @Published private var talk = Transcript()
+    var transcript: [TranscriptLine] { talk.lines }
     @Published var notice: String?
     @Published var isMuted = false { didSet { if isMuted { client.endAudioStream() } } }
     @Published var torch = false { didSet { phone.setTorch(torch) } }
@@ -56,7 +59,11 @@ final class SessionModel: ObservableObject {
     private var claudeTurns: [ClaudeClient.Turn] = []
     /// Claude javobi matnda to'liq chiqadi, Gemini uni o'qiyotganda takrorlamaymiz.
     private var readingClaude = false
-    private var lineOpen = false
+    private var voiceMeter = VoiceMeter()
+    /// Gemini hozir javob yuboryapti.
+    private var replying = false
+    /// Yangi savol berildi: eski javobning qolgan ovozi shu vaqtgacha tashlab yuboriladi.
+    private var dropReplyUntil = Date.distantPast
     private var latest: UIImage?
     private var scene = SceneChange()
     private var lastTalk = Date()
@@ -113,7 +120,7 @@ final class SessionModel: ObservableObject {
                     guard let self, self.phase != .idle, !self.isMuted else { return }
                     self.smoothedLevel = max(level, self.smoothedLevel * 0.8)
                     // Gapirayotganda jonli sharh gapni bo'lmasin.
-                    if level > 0.15 { self.lastTalk = Date() }
+                    if self.voiceMeter.isSpeech(level) { self.lastTalk = Date() }
                     self.client.sendAudio(data)
                 }
             }
@@ -125,6 +132,11 @@ final class SessionModel: ObservableObject {
             if ready { self.micName = self.audio.inputName }
         }
         client.onEvent = { [weak self] in self?.handle($0) }
+        client.isBusy = { [weak self] in
+            guard let self else { return false }
+            return self.isSpeaking || self.isThinking || self.isActing || self.replying
+                || Date().timeIntervalSince(self.lastTalk) < 2.5
+        }
     }
 
     func save(gemini: String, claude: String) {
@@ -153,7 +165,10 @@ final class SessionModel: ObservableObject {
         }
         guard phase == .connecting else { return }
 
-        transcript = []
+        talk = Transcript()
+        voiceMeter = VoiceMeter()
+        replying = false
+        dropReplyUntil = .distantPast
         claudeTurns = []
         scene = SceneChange()
         watcher = TextWatcher()
@@ -200,12 +215,12 @@ final class SessionModel: ObservableObject {
         cameraNote = ""
         fps = 0
         level = 0
-        lineOpen = false
         readingClaude = false
+        replying = false
         micReady = false
         isSpeaking = false
-        isThinking = false
-        isActing = false
+        claudeCalls = []
+        actionCalls = []
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
@@ -213,12 +228,13 @@ final class SessionModel: ObservableObject {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard phase == .live, !text.isEmpty else { return }
         audio.stopPlayback()
+        readingClaude = false
+        if replying { dropReplyUntil = Date().addingTimeInterval(3) }
         lastTalk = Date()
         if let latest { client.sendFrame(FrameEncoder.jpeg(latest, maxSide: 1_024, quality: 0.75)) }
         client.sendText(text)
-        lineOpen = false
-        append(.user, shown ?? text)
-        lineOpen = false
+        talk.endTurn()
+        talk.put(.user, shown ?? text)
     }
 
     // MARK: - Kamera
@@ -330,25 +346,26 @@ final class SessionModel: ObservableObject {
         case .ready:
             phase = .live
         case .audio(let data):
-            audio.play(data)
+            replying = true
+            if Date() > dropReplyUntil { audio.play(data) }
         case .userText(let text):
             lastTalk = Date()
-            append(.user, text)
+            talk.hear(text)
         case .assistantText(let text):
-            if !readingClaude { append(.assistant, text) }
+            if !readingClaude, Date() > dropReplyUntil { talk.say(text) }
         case .toolCall(let call):
             if call.name == GeminiLiveClient.claudeTool { askClaude(call) } else { act(call) }
         case .toolCancelled(let ids):
             ids.forEach { toolTasks.removeValue(forKey: $0)?.cancel() }
-            if toolTasks.isEmpty { isThinking = false; isActing = false }
+            claudeCalls.subtract(ids)
+            actionCalls.subtract(ids)
         case .interrupted:
             audio.stopPlayback()
-            lineOpen = false
-            readingClaude = false
+            endReply()
         case .turnComplete:
-            lineOpen = false
-            readingClaude = false
+            endReply()
         case .reconnecting:
+            endReply()
             if phase == .live { phase = .connecting }
         case .limited:
             if webSearch && brain == .gemini { notice = "Bu kalit bilan internet qidiruvi ochilmadi, qidiruvsiz davom etaman." }
@@ -358,20 +375,23 @@ final class SessionModel: ObservableObject {
         }
     }
 
+    private func endReply() {
+        replying = false
+        readingClaude = false
+        dropReplyUntil = .distantPast
+        talk.endTurn()
+    }
+
     /// Eslatma, taymer, qo'ng'iroq va boshqa ishlar.
     private func act(_ call: ToolCall) {
-        isActing = true
+        actionCalls.insert(call.id)
         toolTasks[call.id] = Task { [weak self] in
             guard let self else { return }
             let outcome = await self.agent.run(call)
             guard !Task.isCancelled, self.phase != .idle else { return }
             self.toolTasks[call.id] = nil
-            if self.toolTasks.isEmpty { self.isActing = false }
-            if let receipt = outcome.receipt {
-                self.lineOpen = false
-                self.append(.action, receipt)
-                self.lineOpen = false
-            }
+            self.actionCalls.remove(call.id)
+            if let receipt = outcome.receipt { self.talk.put(.action, receipt) }
             self.client.sendToolResponse(id: call.id, name: call.name, result: outcome.result)
         }
     }
@@ -386,7 +406,7 @@ final class SessionModel: ObservableObject {
     private func askClaude(_ call: ToolCall) {
         let id = call.id, name = call.name, question = call.text("question")
         let context = Prompts.context(notes: memory.notes)
-        isThinking = true
+        claudeCalls.insert(id)
         let claude = ClaudeClient(apiKey: claudeKey, model: claudeModel.rawValue)
         let image = latest
         let photo = image.map { FrameEncoder.jpeg($0, maxSide: 1_568, quality: 0.8) }
@@ -408,13 +428,11 @@ final class SessionModel: ObservableObject {
             }
             guard let self, !Task.isCancelled, self.phase != .idle else { return }
             self.toolTasks[id] = nil
-            self.isThinking = false
+            self.claudeCalls.remove(id)
             switch result {
             case .success(let answer):
                 self.claudeTurns.append(.init(question: question, answer: answer))
-                self.lineOpen = false
-                self.append(.claude, answer)
-                self.lineOpen = false
+                self.talk.put(.claude, answer)
                 self.readingClaude = true
                 self.client.sendToolResponse(id: id, name: name, result: answer)
             case .failure(let error):
@@ -422,17 +440,6 @@ final class SessionModel: ObservableObject {
                 self.client.sendToolResponse(id: id, name: name, result: "Xato: \(error.localizedDescription)")
             }
         }
-    }
-
-    /// Transkript bo'lak-bo'lak keladi, bir gapni bitta qatorga yig'amiz.
-    private func append(_ role: TranscriptLine.Role, _ text: String) {
-        if lineOpen, let last = transcript.indices.last, transcript[last].role == role {
-            transcript[last].text += text
-        } else {
-            transcript.append(TranscriptLine(role: role, text: text))
-            if transcript.count > 200 { transcript.removeFirst() }
-        }
-        lineOpen = true
     }
 
     nonisolated static func loudness(_ pcm: Data) -> Double {
@@ -458,10 +465,8 @@ final class SessionModel: ObservableObject {
         activeSource = .phone
         brain = .claude
         preview = DemoPhoto.make()
-        transcript = [
-            TranscriptLine(role: .user, text: "Bu simlardan qaysi biri kuygan?"),
-            TranscriptLine(role: .claude, text: "Chapdagi qizil simning izolyatsiyasi qoraygan. Tegishdan oldin tokni o'chiring va tester bilan tekshiring."),
-        ]
+        talk.put(.user, "Bu simlardan qaysi biri kuygan?")
+        talk.put(.claude, "Chapdagi qizil simning izolyatsiyasi qoraygan. Tegishdan oldin tokni o'chiring va tester bilan tekshiring.")
     }
     #endif
 }
