@@ -55,6 +55,7 @@ struct SettingsView: View {
             Picker("Model", selection: $session.model) {
                 ForEach(LiveModel.allCases) { Text($0.title).tag($0) }
             }
+            UsageRow(usage: session.usage)
             Link("Bepul kalit olish", destination: URL(string: "https://aistudio.google.com/apikey")!)
         } header: {
             Text("Gemini")
@@ -116,11 +117,12 @@ struct SettingsView: View {
             }
             Toggle("Internetdan qidirish", isOn: $session.webSearch)
             Toggle("Ko'zoynak mikrofoni", isOn: $session.useGlassesMic)
+            Toggle("Avto-tarjimon", isOn: $session.translator)
             Toggle("Jonli sharh", isOn: $session.commentary)
         } header: {
             Text("Suhbat")
         } footer: {
-            Text("Gapingizni tugatmasdan javob bersa, uzoqroq kutishni tanlang. Jonli sharh yoqilsa, manzara o'zgarganda ko'rganini so'ramasangiz ham aytadi.")
+            Text("Gapingizni tugatmasdan javob bersa, uzoqroq kutishni tanlang. Avto-tarjimon chet tilidagi yozuvga qarasangiz, o'zbekchasini aytadi. Jonli sharh yoqilsa, manzara o'zgarganda ko'rganini so'ramasangiz ham aytadi.")
         }
     }
 
@@ -206,5 +208,14 @@ private struct MemorySection: View {
         } footer: {
             Text("\"Eslab qol\" desangiz, shu yerga yoziladi va har suhbatda ishlatiladi. O'chirish uchun chapga suring.")
         }
+    }
+}
+
+private struct UsageRow: View {
+    @ObservedObject var usage: Usage
+
+    var body: some View {
+        LabeledContent("Bugun gaplashildi", value: "\(usage.seconds / 60) daqiqa")
+        LabeledContent("Kunlik limit yangilanadi", value: Usage.nextReset().formatted(date: .omitted, time: .shortened))
     }
 }

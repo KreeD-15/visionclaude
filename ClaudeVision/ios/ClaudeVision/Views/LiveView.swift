@@ -83,6 +83,15 @@ struct LiveView: View {
             .accessibilityLabel(session.activeSource == .glasses ? "iPhone kamerasiga o'tish" : "Ko'zoynak kamerasiga o'tish")
 
             Button {
+                session.translator.toggle()
+                session.notice = session.translator
+                    ? "Avto-tarjimon yoqildi: chet tilidagi yozuvga qarang, o'zbekcha aytadi."
+                    : "Avto-tarjimon o'chirildi."
+            } label: { Image(systemName: "character.bubble.fill") }
+                .buttonStyle(RoundButton(active: session.translator))
+                .accessibilityLabel(session.translator ? "Avto-tarjimonni o'chirish" : "Avto-tarjimonni yoqish")
+
+            Button {
                 session.commentary.toggle()
                 session.notice = session.commentary
                     ? "Jonli sharh yoqildi: manzara o'zgarsa, o'zi aytib beradi."
@@ -101,7 +110,7 @@ struct LiveView: View {
                     Text(asked.text).font(.subheadline).foregroundStyle(Theme.sky).lineLimit(2)
                 }
                 if let last = session.transcript.last, last.role != .user {
-                    Text(last.text).font(.title3.weight(.medium)).lineLimit(7).truncationMode(.head)
+                    Text(last.text).font(.title3.weight(.medium)).lineLimit(9).truncationMode(.head)
                     if last.role == .claude {
                         Text("Claude javobi").font(.caption).foregroundStyle(Theme.marigold)
                     }

@@ -333,3 +333,61 @@ final class AgentTests: XCTestCase {
         XCTAssertNil(past.receipt)
     }
 }
+
+final class TranslatorTests: XCTestCase {
+    private let russian = "Внимание! Перед ремонтом отключите питание устройства"
+
+    func testSpeaksOnceForSteadyForeignText() {
+        var watcher = TextWatcher()
+        XCTAssertNil(watcher.next(russian), "birinchi kadrda shoshmasin")
+        XCTAssertNotNil(watcher.next(russian))
+        XCTAssertNil(watcher.next(russian), "takrorlamasin")
+        XCTAssertNil(watcher.next("Remove the paper tray and close the cover"))
+        XCTAssertNotNil(watcher.next("Remove the paper tray and close the cover"))
+    }
+
+    func testUzbekIsNotTranslated() {
+        XCTAssertFalse(TextWatcher.isForeign("Eshikni yoping va chiroqni o‘chiring, bu xona uchun kerak"))
+        XCTAssertFalse(TextWatcher.isForeign("Ҳужжатлар учун қабул бўлими"))
+        XCTAssertTrue(TextWatcher.isForeign(russian))
+        XCTAssertTrue(TextWatcher.isForeign("Paper jam. Open the rear door"))
+    }
+
+    /// Haqiqiy rasmdan model va xato kodini o'qiydi.
+    func testReadsLabelFromPhoto() async {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 1_080, height: 1_920)).image {
+            UIColor.white.setFill()
+            $0.fill(CGRect(x: 0, y: 0, width: 1_080, height: 1_920))
+            let style: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 64), .foregroundColor: UIColor.black]
+            ("LaserJet M428fdw" as NSString).draw(at: CGPoint(x: 120, y: 700), withAttributes: style)
+            ("Paper jam 13.B2" as NSString).draw(at: CGPoint(x: 120, y: 860), withAttributes: style)
+        }
+        let text = await LabelReader.read(image, codes: true).text
+        XCTAssertTrue(text.contains("M428fdw"), text)
+        XCTAssertTrue(text.contains("13.B2"), text)
+    }
+}
+
+@MainActor
+final class GuideTests: XCTestCase {
+    func testStepsAreShownNumbered() async {
+        let agent = AgentTools(memory: Memory(defaults: UserDefaults(suiteName: UUID().uuidString)!))
+        let outcome = await agent.run(.init(
+            id: "1", name: "show_steps", args: ["title": "Qog'oz tiqilishi", "steps": "1. Tokdan uzing\n- Orqa eshikni oching\n\nQog'ozni torting"]))
+        XCTAssertEqual(outcome.receipt, "Qog'oz tiqilishi\n1. Tokdan uzing\n2. Orqa eshikni oching\n3. Qog'ozni torting")
+    }
+
+    func testUsageResetsOnPacificMidnight() {
+        var now = Date(timeIntervalSince1970: 1_798_009_200) // 2026-12-23 07:00 UTC
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let usage = Usage(defaults: defaults, now: { now })
+        usage.addSecond()
+        usage.addSecond()
+        XCTAssertEqual(Usage(defaults: defaults, now: { now }).seconds, 2)
+        XCTAssertEqual(Usage.nextReset(after: now).timeIntervalSince1970, 1_798_012_800)
+        now = now.addingTimeInterval(7_200)
+        usage.addSecond()
+        XCTAssertEqual(usage.seconds, 1)
+        XCTAssertTrue(GeminiLiveClient.explain("You exceeded your current quota").contains("limiti tugadi"))
+    }
+}

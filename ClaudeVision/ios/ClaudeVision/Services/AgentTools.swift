@@ -59,6 +59,10 @@ final class AgentTools: NSObject, CLLocationManagerDelegate {
     /// Kamera chirog'i va kattalashtirishni sessiya boshqaradi.
     var onCamera: ((_ torch: Bool?, _ zoom: Bool?) -> String)?
 
+    var onMode: ((_ translator: Bool?, _ commentary: Bool?) -> String)?
+    /// Hozirgi kadrdagi yozuv.
+    var onRead: (() async -> LabelReader.Reading?)?
+
     private let store = EKEventStore()
     private lazy var locator = CLLocationManager()
     private var locationWaiter: CheckedContinuation<CLLocation?, Never>?
@@ -109,6 +113,15 @@ final class AgentTools: NSObject, CLLocationManagerDelegate {
             "flashlight": ("BOOLEAN", "true for on, false for off."),
             "zoom": ("BOOLEAN", "true for 2x, false for normal."),
         ], required: []),
+        tool("set_mode", "Turns an automatic mode on or off when the user asks.", [
+            "translator": ("BOOLEAN", "Automatic translation of foreign text in view."),
+            "commentary": ("BOOLEAN", "Automatic spoken description of the scene."),
+        ], required: []),
+        tool("read_label", "Reads the exact text, model number, serial number, error code, barcode or QR code now in view. More precise than looking at the video.", [:], required: []),
+        tool("show_steps", "Shows short numbered steps on the phone screen while you guide the user by voice.", [
+            "title": ("STRING", "What is being fixed or set up."),
+            "steps": ("STRING", "The steps in the user's language, one per line, without numbers."),
+        ], required: ["title", "steps"]),
     ]
 
     private static func tool(
@@ -148,6 +161,20 @@ final class AgentTools: NSObject, CLLocationManagerDelegate {
                 return .init(result: "O'chirildi: \(count) ta.", receipt: count > 0 ? "Xotiradan o'chirildi" : nil)
             case "control_camera":
                 return .init(result: onCamera?(call.args["flashlight"] as? Bool, call.args["zoom"] as? Bool) ?? "Kamera yopiq.")
+            case "set_mode":
+                return .init(result: onMode?(call.args["translator"] as? Bool, call.args["commentary"] as? Bool) ?? "Xato.")
+            case "read_label":
+                guard let reading = await onRead?() else { throw fail("kamera yopiq.") }
+                guard !reading.isEmpty else {
+                    throw fail("yozuv o'qilmadi. Yaqinroq keltirish, qimirlatmaslik yoki chiroqni yoqishni so'rang.")
+                }
+                return .init(result: String(reading.summary.prefix(2_000)))
+            case "show_steps":
+                let steps = Self.steps(call.text("steps"))
+                guard !steps.isEmpty else { throw fail("qadamlar yo'q.") }
+                let list = steps.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+                return .init(result: "Ekranda ko'rsatildi. Endi birinchi qadamni ayting va javobini kuting.",
+                             receipt: "\(call.text("title"))\n\(list)")
             default: return .init(result: "Xato: bunday ish yo'q.")
             }
         } catch {
@@ -156,6 +183,14 @@ final class AgentTools: NSObject, CLLocationManagerDelegate {
     }
 
     private func fail(_ text: String) -> ClaudeClient.Failure { .init(text: text) }
+
+    static func steps(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline)
+            .map { $0.replacingOccurrences(of: #"^\s*(\d+[.)]|[-•*])\s*"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .prefix(10).map { $0 }
+    }
 
     static func date(_ text: String, calendar: Calendar = .current) -> Date? {
         let formatter = DateFormatter()

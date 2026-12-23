@@ -239,17 +239,25 @@ final class GeminiLiveClient {
 
         // 1007/1008: kalit, model yoki limit xatosi. Qayta urinish foyda bermaydi.
         if (code == 1007 || code == 1008) && resumeHandle == nil {
-            onEvent?(.failed(reason.isEmpty ? "Gemini ulanishni rad etdi (\(code))." : "Gemini: \(reason)"))
+            onEvent?(.failed(reason.isEmpty ? "Gemini ulanishni rad etdi (\(code))." : Self.explain(reason)))
             return
         }
         if code == 1007 || code == 1008 { resumeHandle = nil }
 
         attempts += 1
         guard attempts <= 5 else {
-            onEvent?(.failed(reason.isEmpty ? "Internet uzildi: \(error.localizedDescription)" : "Gemini: \(reason)"))
+            onEvent?(.failed(reason.isEmpty ? "Internet uzildi: \(error.localizedDescription)" : Self.explain(reason)))
             return
         }
         scheduleReconnect(after: Double(min(attempts, 4)))
+    }
+
+    static func explain(_ reason: String, now: Date = Date()) -> String {
+        if reason.localizedCaseInsensitiveContains("quota") || reason.localizedCaseInsensitiveContains("exhausted") {
+            let reset = Usage.nextReset(after: now).formatted(date: .omitted, time: .shortened)
+            return "Gemini limiti tugadi. Bir ozdan keyin urinib ko'ring. Kunlik limit bo'lsa, soat \(reset) da yangilanadi."
+        }
+        return "Gemini: \(reason)"
     }
 
     private func scheduleReconnect(after seconds: Double) {
